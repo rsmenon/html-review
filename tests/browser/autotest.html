@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html><head><title>autotest</title></head>
+<body>
+<!-- Self-driving overlay test: loaded as a sibling page of index.html, it
+     exercises capture, offsets, submit, and ack, then reports PASS/FAIL
+     lines through a comment thread for the orchestrator to read. -->
+<h2 id="hd">Sibling Heading</h2>
+<p id="tgt">Margin fell by 3&nbsp;pts &mdash; see Q&amp;A section.</p>
+<script>
+(function () {
+  var R = [];
+  function log(n, ok, x) { R.push((ok ? "PASS" : "FAIL") + "  " + n + (x ? " :: " + x : "")); }
+  function poll(fn, cb, tries) {
+    tries = tries || 40;
+    var t = setInterval(function () {
+      var v = null;
+      try { v = fn(); } catch (e) {}
+      if (v || tries-- <= 0) { clearInterval(t); cb(v); }
+    }, 200);
+  }
+  function anns() {
+    try { return JSON.parse(sessionStorage.getItem("hrAnns") || "[]"); } catch (e) { return []; }
+  }
+  window.addEventListener("load", function () { setTimeout(step1, 300); });
+  function step1() {
+    log("overlay built on sibling page", !!document.getElementById("hr-toolbar"));
+    log("page var", window.__hrPage === "autotest.html", window.__hrPage);
+    log("target var", window.__hrTarget === "index.html", window.__hrTarget);
+    // text-anchored delete on a selection, element-anchored delete on a click
+    document.querySelector("#hr-toolbar .hr-delete").click();
+    var tn = document.getElementById("tgt").firstChild;
+    var rg = document.createRange(); rg.setStart(tn, 0); rg.setEnd(tn, tn.textContent.length);
+    var sel = getSelection(); sel.removeAllRanges(); sel.addRange(rg);
+    document.getElementById("tgt").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    document.querySelector("#hr-toolbar .hr-delete").click();
+    document.getElementById("hd").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    poll(function () {
+      var a = anns();
+      return a.length === 2 && a[0].anchor.src && a[0].anchor.src.start != null &&
+             a[1].anchor.src ? a : null;
+    }, step2);
+  }
+  function step2(a) {
+    if (!a) { log("annotations stamped with src", false, JSON.stringify(anns())); return done(); }
+    var t = a[0], e = a[1];
+    log("text anchor page", t.anchor.page === "autotest.html", t.anchor.page);
+    log("text anchor unique + sha", t.anchor.src.matches === 1 && !!t.anchor.src.sha);
+    log("occurrence recorded", t.anchor.occ === 0 && t.anchor.occN === 1,
+        "occ=" + t.anchor.occ + "/" + t.anchor.occN);
+    fetch("/__review__/source?page=autotest.html").then(function (r) { return r.json(); })
+      .then(function (d) {
+        var raw = Array.from(d.text).slice(t.anchor.src.start, t.anchor.src.end).join("");
+        log("text offsets exact (code points)",
+            raw === "Margin fell by 3&nbsp;pts &mdash; see Q&amp;A section.", raw);
+        log("element anchor pinned", e.anchor.src.pin === true && e.anchor.src.start != null);
+        var pin = Array.from(d.text).slice(e.anchor.src.start, e.anchor.src.end).join("");
+        log("element pin exact", pin === "Sibling Heading", pin);
+        step3();
+      }).catch(function (err) { log("source fetch", false, String(err)); done(); });
+  }
+  function step3() {
+    document.getElementById("hr-submit").click();
+    poll(function () {
+      var g = JSON.parse(sessionStorage.getItem("hrInflight") || "[]");
+      return g.length === 1 &&
+             document.getElementById("hr-inflight").style.display !== "none" ? g : null;
+    }, function (g) {
+      log("inflight recorded + section visible", !!g);
+      if (!g) return done();
+      document.getElementById("hr-if-head").click();
+      var items = document.querySelectorAll("#hr-if-list .hr-if-item").length;
+      log("inflight items rendered", items === 2, "items=" + items);
+      var tok = new URLSearchParams(location.search).get("t");
+      fetch("/__review__/ack", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-Review-Token": tok },
+        body: JSON.stringify({ round: g[0].round }) });
+      poll(function () {
+        var hidden = document.getElementById("hr-inflight").style.display === "none";
+        var empty = JSON.parse(sessionStorage.getItem("hrInflight") || "[]").length === 0;
+        return hidden && empty ? true : null;
+      }, function (ok) { log("ack clears inflight via poll", !!ok); done(); });
+    });
+  }
+  function done() {
+    var tok = new URLSearchParams(location.search).get("t");
+    fetch("/__review__/thread", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Review-Token": tok },
+      body: JSON.stringify({ anchor: { page: "autotest.html", type: "element", tag: "pre" },
+                             text: "AUTOTEST\n" + R.join("\n") }) });
+  }
+})();
+</script>
+</body></html>

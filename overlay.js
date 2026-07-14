@@ -2,8 +2,11 @@
    Lets the user mark suggested edits (custom / replace / delete / insert) on a
    rendered HTML page, anchored to text ranges or elements, and submit them back
    to the agent, plus start comment threads the agent replies to live (threads
-   are server-side state, never part of the file). Live-reloads when the agent
-   edits the underlying file. */
+   are server-side state, never part of the file). Anchors carry exact offsets
+   into the page's raw source (mapped through an entity/tag-aware scan) and the
+   page's path, so one review can span linked sibling pages. Reloads once per
+   round: file changes are held while a round is in flight and released by the
+   agent's ack. */
 (function () {
   "use strict";
   if (window.__hrReview) return;
@@ -13,7 +16,18 @@
   // Session token from the page URL; the server rejects POSTs without it so
   // other local processes / cross-origin pages can't forge feedback. The
   // custom header also forces a CORS preflight the server never answers.
+  // Cached per-tab so it survives navigation to sibling pages, whose links
+  // don't carry the ?t= query.
   var TOKEN = new URLSearchParams(location.search).get("t") || "";
+  try {
+    if (TOKEN) sessionStorage.setItem("hrToken", TOKEN);
+    else TOKEN = sessionStorage.getItem("hrToken") || "";
+  } catch (e) {}
+  // Server-relative path of this page and of the file the review was launched
+  // on (both injected by the server). Anchors carry PAGE so one round can
+  // span multiple pages.
+  var PAGE = window.__hrPage || "";
+  var TARGET = window.__hrTarget || PAGE;
   function post(path, body) {
     return fetch(API + path, {
       method: "POST",
@@ -25,6 +39,7 @@
   var mode = "browse";   // "browse" | "annotate"
   var tool = null;       // one of TOOLS when annotating
   var anns = [];         // pending edits: {id, n, kind, anchor, note, _t}
+  var inflight = [];     // submitted rounds not yet applied: {round, items}
   var progress = { in_progress: 0, completed: 0 };  // server-side round counts
   var threads = [];      // comment threads, fetched from the server
   var lastRev = -1;      // threads.json revision last rendered
@@ -64,6 +79,208 @@
     return parts.join(" > ");
   }
 
+  // ---------- source mapping ----------
+  // The page's raw source, fetched once per load and scanned into a decoded
+  // text stream aligned with the DOM's text (tags and comments skipped,
+  // entities decoded, CRLF normalized), with per-character raw offsets. Lets
+  // anchors carry exact source spans instead of leaving the agent to
+  // fuzzy-match rendered text back to the file.
+  var src = null; // {mtime, dec, start, end}
+  // Entity decoding runs in tiers: numeric refs arithmetically, this table
+  // for the common named refs (pure, fast, Node-testable), then the browser's
+  // parser for anything else (decodeUnknown below).
+  var NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'",
+    nbsp: "\u00a0", shy: "\u00ad", mdash: "\u2014", ndash: "\u2013",
+    hellip: "\u2026", ldquo: "\u201c", rdquo: "\u201d", lsquo: "\u2018",
+    rsquo: "\u2019", copy: "\u00a9", reg: "\u00ae", trade: "\u2122",
+    deg: "\u00b0", middot: "\u00b7", bull: "\u2022", times: "\u00d7",
+    divide: "\u00f7", plusmn: "\u00b1", laquo: "\u00ab", raquo: "\u00bb",
+    sect: "\u00a7", para: "\u00b6", euro: "\u20ac", pound: "\u00a3",
+    yen: "\u00a5", cent: "\u00a2", micro: "\u00b5", dagger: "\u2020",
+    Dagger: "\u2021", permil: "\u2030", larr: "\u2190", rarr: "\u2192",
+    uarr: "\u2191", darr: "\u2193" };
+  // Tier 3 for names outside the table: let the browser's own parser decode
+  // (full HTML5 coverage, all 2,231 names), memoized per distinct name.
+  // DOMParser builds an inert document and is not a Trusted-Types sink; if it
+  // still throws (or doesn't exist — e.g. the Node test harness), the entity
+  // stays literal and the anchor falls back to search heuristics — fail-safe.
+  var entMemo = {};
+  function decodeUnknown(name) {
+    if (entMemo.hasOwnProperty(name)) return entMemo[name];
+    var out = null;
+    try {
+      var body = new DOMParser()
+        .parseFromString("<!doctype html><body>&" + name + ";", "text/html").body;
+      var t = body ? body.textContent : "";
+      if (t && t !== "&" + name + ";") out = t;
+    } catch (e) {}
+    return (entMemo[name] = out);
+  }
+  function decodeEntity(text, i) {
+    var m = /^&#x([0-9a-fA-F]{1,6});/.exec(text.slice(i, i + 10));
+    if (m) return [String.fromCodePoint(parseInt(m[1], 16)), m[0].length];
+    m = /^&#([0-9]{1,7});/.exec(text.slice(i, i + 10));
+    if (m) return [String.fromCodePoint(parseInt(m[1], 10)), m[0].length];
+    m = /^&([a-zA-Z][a-zA-Z0-9]{1,31});/.exec(text.slice(i, i + 34));
+    if (m) {
+      var v = NAMED.hasOwnProperty(m[1]) ? NAMED[m[1]] : decodeUnknown(m[1]);
+      if (v != null) return [v, m[0].length];
+    }
+    return null; // undecodable entity stays literal, so a match just fails safe
+  }
+  function buildSourceMap(text) {
+    var dec = [], start = [], end = [], lower = text.toLowerCase();
+    var i = 0, n = text.length;
+    // Offsets are recorded in Unicode code points, not UTF-16 units, so the
+    // agent can slice the file text directly (e.g. Python str indexing).
+    // cpAt is called with non-decreasing unit offsets and advances a cursor.
+    var cp = 0, cpUnit = 0;
+    function cpAt(unit) {
+      while (cpUnit < unit) {
+        var u = text.charCodeAt(cpUnit);
+        cpUnit += (u >= 0xd800 && u <= 0xdbff && cpUnit + 1 < n &&
+                   (text.charCodeAt(cpUnit + 1) & 0xfc00) === 0xdc00) ? 2 : 1;
+        cp++;
+      }
+      return cp;
+    }
+    while (i < n) {
+      var c = text[i];
+      if (c === "<") {
+        if (text.startsWith("<!--", i)) {
+          var e = text.indexOf("-->", i + 4);
+          i = e === -1 ? n : e + 3;
+          continue;
+        }
+        var open = /^<([a-zA-Z][a-zA-Z0-9-]*)/.exec(text.slice(i, i + 40));
+        var j = i + 1, q = null; // scan to tag end, honoring quoted attributes
+        while (j < n) {
+          var ch = text[j];
+          if (q) { if (ch === q) q = null; }
+          else if (ch === '"' || ch === "'") q = ch;
+          else if (ch === ">") break;
+          j++;
+        }
+        i = j >= n ? n : j + 1;
+        if (open) { // raw-text elements: skip contents wholesale
+          var name = open[1].toLowerCase();
+          if (name === "script" || name === "style" || name === "title") {
+            var close = lower.indexOf("</" + name, i);
+            i = close === -1 ? n : close;
+          }
+        }
+        continue;
+      }
+      if (c === "&") {
+        var d = decodeEntity(text, i);
+        if (d) {
+          var cs = cpAt(i), ce = cpAt(i + d[1]);
+          for (var k = 0; k < d[0].length; k++) {
+            dec.push(d[0][k]); start.push(cs); end.push(ce);
+          }
+          i += d[1];
+          continue;
+        }
+      }
+      if (c === "\r") { // the DOM sees parser-normalized newlines
+        var re = i + (text[i + 1] === "\n" ? 2 : 1);
+        dec.push("\n"); start.push(cpAt(i)); end.push(cpAt(re));
+        i = re;
+        continue;
+      }
+      dec.push(c); start.push(cpAt(i)); end.push(cpAt(i + 1));
+      i++;
+    }
+    return { dec: dec.join(""), start: start, end: end };
+  }
+  function fetchSource() {
+    fetch(API + "source?page=" + encodeURIComponent(PAGE), { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var m = buildSourceMap(d.text || "");
+        src = { mtime: d.mtime || 0, sha: d.sha256 || null,
+                dec: m.dec, start: m.start, end: m.end };
+        // re-stamp anchors captured or restored before the source arrived,
+        // so submitted offsets always describe the current file
+        anns.forEach(recapture);
+        persist();
+        renderList();
+      }).catch(function () { src = null; });
+  }
+  // Occurrence index of the range's quote within the DOM's own text stream.
+  // When the DOM and the decoded source agree on the occurrence count, the
+  // nth DOM occurrence is the nth source occurrence — exact disambiguation
+  // for duplicated quotes.
+  // The page's text nodes and their concatenated text — the single stream
+  // both occurrence indexing (capture) and re-anchoring (restore) run over,
+  // so occurrence counts always compare like with like.
+  function bodyTextNodes() {
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        if (isOurs(n)) return NodeFilter.FILTER_REJECT;
+        var p = n.parentElement;
+        return p && p.closest("script,style") ? NodeFilter.FILTER_REJECT
+                                              : NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var nodes = [], full = "", n;
+    while ((n = walker.nextNode())) {
+      nodes.push({ node: n, start: full.length });
+      full += n.textContent;
+    }
+    return { nodes: nodes, full: full };
+  }
+  function domQuoteIndex(range, quote) {
+    if (!quote) return null;
+    var bt = bodyTextNodes();
+    var pos = -1;
+    for (var k = 0; k < bt.nodes.length; k++) {
+      if (bt.nodes[k].node === range.startContainer) {
+        pos = bt.nodes[k].start + range.startOffset;
+        break;
+      }
+    }
+    if (pos < 0 || bt.full.substr(pos, quote.length) !== quote) return null;
+    var idx = 0, total = 0, found = false, i = bt.full.indexOf(quote);
+    while (i !== -1) {
+      if (i === pos) found = true;
+      if (i < pos) idx++;
+      total++;
+      i = bt.full.indexOf(quote, i + 1);
+    }
+    return found ? { idx: idx, total: total } : null;
+  }
+  // Exact source span for a DOM quote: unique match, else nth-occurrence
+  // alignment, else prefix/suffix filtering, else report the ambiguity.
+  function srcStamp(quote, dom, prefix, suffix) {
+    if (!src) return null;
+    if (!quote) return { mtime: src.mtime, sha: src.sha, matches: 0 };
+    var hits = [], i = src.dec.indexOf(quote);
+    while (i !== -1) { hits.push(i); i = src.dec.indexOf(quote, i + 1); }
+    var out = { mtime: src.mtime, sha: src.sha, matches: hits.length };
+    if (!hits.length) return out; // not in static source (runtime-generated)
+    var pick = -1;
+    if (hits.length === 1) pick = 0;
+    else if (dom && dom.total === hits.length) pick = dom.idx;
+    else {
+      var left = [];
+      for (var h = 0; h < hits.length; h++) {
+        var a = hits[h];
+        if (prefix && src.dec.slice(Math.max(0, a - prefix.length), a) !== prefix) continue;
+        if (suffix && src.dec.substr(a + quote.length, suffix.length) !== suffix) continue;
+        left.push(h);
+      }
+      if (left.length === 1) pick = left[0];
+    }
+    if (pick >= 0 && pick < hits.length) {
+      out.start = src.start[hits[pick]];
+      out.end = src.end[hits[pick] + quote.length - 1];
+    } else {
+      out.starts = hits.slice(0, 8).map(function (h) { return src.start[h]; });
+    }
+    return out;
+  }
+
   function textAnchor(range) {
     // prefix/suffix come from the containers that actually hold the range's
     // endpoints — a selection can start and end in different text nodes. A
@@ -72,12 +289,22 @@
     var sc = range.startContainer, ec = range.endContainer;
     var startText = sc.nodeType === 3 ? sc.textContent || "" : "";
     var endText = ec.nodeType === 3 ? ec.textContent || "" : "";
+    var quote = range.toString();
+    var prefix = startText.slice(Math.max(0, range.startOffset - 48), range.startOffset);
+    var suffix = endText.slice(range.endOffset, range.endOffset + 48);
+    var dom = domQuoteIndex(range, quote);
     return {
       type: "text",
-      quote: range.toString(),
-      prefix: startText.slice(Math.max(0, range.startOffset - 48), range.startOffset),
-      suffix: endText.slice(range.endOffset, range.endOffset + 48),
-      selector: cssPath(range.commonAncestorContainer)
+      page: PAGE,
+      quote: quote,
+      prefix: prefix,
+      suffix: suffix,
+      // which occurrence of quote (of how many) this was in the DOM text —
+      // restores after a reload re-anchor to the same occurrence, not the first
+      occ: dom ? dom.idx : null,
+      occN: dom ? dom.total : null,
+      selector: cssPath(range.commonAncestorContainer),
+      src: srcStamp(quote, dom, prefix, suffix)
     };
   }
 
@@ -91,15 +318,41 @@
     return best ? (best.textContent || "").trim().replace(/\s+/g, " ").slice(0, 80) : null;
   }
 
+  function firstTextIn(elm) {
+    var walker = document.createTreeWalker(elm, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        if (isOurs(n) || !n.textContent.trim()) return NodeFilter.FILTER_REJECT;
+        var p = n.parentElement;
+        return p && p.closest("script,style") ? NodeFilter.FILTER_REJECT
+                                              : NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    return walker.nextNode();
+  }
+
   function elementAnchor(elm) {
     var out = elm.outerHTML || "";
-    return {
+    var a = {
       type: "element",
+      page: PAGE,
       tag: elm.tagName.toLowerCase(),
       selector: cssPath(elm),
       heading: precedingHeading(elm),
       snippet: out.length > 320 ? out.slice(0, 320) + "…" : out
     };
+    // Exact source pin: the element's first text run. The offsets point
+    // *inside* the element — the agent reads outward for the tag boundaries,
+    // since outerHTML is a re-serialization that can't be matched verbatim.
+    var pinNode = firstTextIn(elm);
+    if (pinNode) {
+      var r = document.createRange();
+      r.setStart(pinNode, 0);
+      r.setEnd(pinNode, Math.min(pinNode.textContent.length, 120));
+      var pin = r.toString();
+      var s = srcStamp(pin, domQuoteIndex(r, pin), "", "");
+      if (s) { s.pin = true; a.src = s; }
+    }
+    return a;
   }
 
   // ---------- modal note entry ----------
@@ -139,6 +392,17 @@
   // they never leak into another review). After a reload the _t element is
   // re-resolved from the anchor's selector.
   var ANN_KEY = "hrAnns";
+  var INFLIGHT_KEY = "hrInflight";
+  function pageOf(anchor) { return (anchor && anchor.page) || TARGET; }
+  function isForeign(a) { return pageOf(a.anchor) !== PAGE; }
+  function isLost(a) {
+    if (isForeign(a)) return false;
+    // text anchors live or die by their quote: a dead quote with a live
+    // container selector must not masquerade as found — after structural
+    // edits the selector can resolve to a different element entirely
+    if (a.anchor && a.anchor.type === "text") return !a._r;
+    return !a._t || !a._t.isConnected;
+  }
   function resolveEl(anchor) {
     try { return anchor && anchor.selector ? document.querySelector(anchor.selector) : null; }
     catch (e) { return null; }
@@ -146,32 +410,38 @@
   // Rebuild a live Range for a text anchor so its marker hugs the selected
   // text rather than the whole container. Used after reloads, where the
   // original selection Range is gone; returns null when the quote can't be
-  // found (the marker then falls back to the container element).
+  // found or can't be disambiguated (the annotation then reads as lost).
+  // Deliberately searches the whole body, not the anchor's selector: after a
+  // structural edit the selector can resolve to a different element whose
+  // lone quote occurrence would masquerade as an unambiguous match — and the
+  // stored occurrence index is body-wide, so the search must be too.
   function findTextRange(anchor) {
     if (!anchor || anchor.type !== "text" || !anchor.quote) return null;
-    var root = resolveEl(anchor) || document.body;
-    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode: function (n) {
-        return isOurs(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
-      }
-    });
-    var nodes = [], full = "", n;
-    while ((n = walker.nextNode())) {
-      nodes.push({ node: n, start: full.length });
-      full += n.textContent;
-    }
+    var bt = bodyTextNodes(), nodes = bt.nodes, full = bt.full;
     var hits = [], i = full.indexOf(anchor.quote);
     while (i !== -1) { hits.push(i); i = full.indexOf(anchor.quote, i + 1); }
     if (!hits.length) return null;
-    var at = hits[0];
-    if (hits.length > 1 && anchor.prefix) {
-      for (var h = 0; h < hits.length; h++) {
-        if (full.slice(Math.max(0, hits[h] - anchor.prefix.length), hits[h]) === anchor.prefix) {
-          at = hits[h];
-          break;
-        }
-      }
+    // Duplicates must resolve to the occurrence the user actually marked:
+    // same-count alignment via the stored occurrence index, else a
+    // prefix+suffix filter that must be unique. Ambiguity means lost (the
+    // panel warns) — never a silent first-occurrence guess.
+    var at = -1;
+    if (hits.length === 1) {
+      at = hits[0];
+    } else if (anchor.occ != null && anchor.occN === hits.length &&
+               anchor.occ < hits.length) {
+      at = hits[anchor.occ];
+    } else {
+      var left = hits.filter(function (h) {
+        if (anchor.prefix &&
+            full.slice(Math.max(0, h - anchor.prefix.length), h) !== anchor.prefix) return false;
+        if (anchor.suffix &&
+            full.substr(h + anchor.quote.length, anchor.suffix.length) !== anchor.suffix) return false;
+        return true;
+      });
+      if (left.length === 1) at = left[0];
     }
+    if (at < 0) return null;
     var range = document.createRange();
     function place(pos, isStart) {
       for (var k = 0; k < nodes.length; k++) {
@@ -186,6 +456,36 @@
     }
     return place(at, true) && place(at + anchor.quote.length, false) ? range : null;
   }
+  // An element selector can silently re-resolve to a *different* element after
+  // a structural edit (:nth-of-type shifts). Require the stored snippet's text
+  // to still appear in the candidate before trusting it.
+  function validSnippet(elm, anchor) {
+    if (!elm || elm.tagName.toLowerCase() !== anchor.tag) return false;
+    var s = anchor.snippet || "";
+    var lt = s.lastIndexOf("<"), gt = s.lastIndexOf(">");
+    if (lt > gt) s = s.slice(0, lt); // drop a truncated trailing tag
+    var want = s.replace(/<[^>]*>/g, " ").replace(/…/g, " ")
+                .replace(/\s+/g, " ").trim().slice(0, 40);
+    if (!want) return true; // nothing textual to compare (e.g. <img>)
+    var have = (elm.textContent || "").replace(/\s+/g, " ").trim();
+    return have.indexOf(want) !== -1;
+  }
+  // Refresh a re-anchored annotation so its anchor (selector, context, source
+  // offsets) describes the file as it exists now — not the pre-round version
+  // it was originally marked against.
+  function recapture(a) {
+    if (isForeign(a)) return;
+    if (a.anchor.type === "text") {
+      if (!a._r) return; // lost: keep the stale anchor so the panel warns
+      var na = textAnchor(a._r);
+      if (na.quote !== a.anchor.quote) return;
+      a.anchor = na;
+      var sc = a._r.startContainer;
+      a._t = sc.nodeType === 1 ? sc : sc.parentElement;
+    } else if (a._t && a._t.isConnected) {
+      a.anchor = elementAnchor(a._t);
+    }
+  }
   function persist() {
     try {
       sessionStorage.setItem(ANN_KEY, JSON.stringify(anns.map(function (a) {
@@ -197,11 +497,24 @@
     var saved = [];
     try { saved = JSON.parse(sessionStorage.getItem(ANN_KEY) || "[]"); } catch (e) {}
     saved.forEach(function (a) {
-      a._t = resolveEl(a.anchor);
-      a._r = findTextRange(a.anchor);
+      if (isForeign(a)) {
+        a._t = null; a._r = null; // lives on another page; no marker here
+      } else {
+        a._t = resolveEl(a.anchor);
+        a._r = findTextRange(a.anchor);
+        if (a.anchor.type === "element" && a._t && !validSnippet(a._t, a.anchor)) {
+          a._t = null; // selector re-resolved to some other element
+        }
+      }
       anns.push(a);
       if (a.n > counter) counter = a.n;
     });
+  }
+  function persistInflight() {
+    try { sessionStorage.setItem(INFLIGHT_KEY, JSON.stringify(inflight)); } catch (e) {}
+  }
+  function restoreInflight() {
+    try { inflight = JSON.parse(sessionStorage.getItem(INFLIGHT_KEY) || "[]"); } catch (e) {}
   }
 
   // ---------- comment threads (server-side state, never part of the file) ----------
@@ -210,8 +523,10 @@
       .then(function (d) {
         lastRev = d.rev || 0;
         threads = (d.threads || []).map(function (t) {
-          t._t = resolveEl(t.anchor);
-          t._r = findTextRange(t.anchor);
+          if (pageOf(t.anchor) === PAGE) {
+            t._t = resolveEl(t.anchor);
+            t._r = findTextRange(t.anchor);
+          }
           return t;
         });
         renderThreads();
@@ -302,6 +617,8 @@
     if (!commentsLayer) return;
     commentsLayer.innerHTML = "";
     threads.forEach(function (t) {
+      // cards only for this page's threads; other pages render their own
+      if (pageOf(t.anchor) !== PAGE) { t._card = null; return; }
       t._card = buildCard(t);
       commentsLayer.appendChild(t._card);
     });
@@ -400,9 +717,11 @@
     if (kind === "delete") return add(kind, anchor, null, holder, live);
     var note = await ask(
       kind === "comment" ? "Comment on selection" :
+      kind === "insert" ? "Insert after selection" :
       kind === "replace" ? "Replace selected text" : "Custom edit on selection",
       "“" + snippet + "”",
       kind === "comment" ? "Start a comment thread…" :
+      kind === "insert" ? "Content to add right after the selected text…" :
       kind === "replace" ? "New text, or an instruction…" : "Describe the change…");
     if (!note) return;
     if (kind === "comment") return postThread(anchor, note);
@@ -450,7 +769,7 @@
     clearHover();
     var sel = window.getSelection();
     var hasText = sel && !sel.isCollapsed && sel.toString().trim();
-    if (hasText && tool !== "insert") {
+    if (hasText) {
       var range = sel.getRangeAt(0);
       if (!isOurs(range.commonAncestorContainer)) createFromText(range, tool);
       sel.removeAllRanges();
@@ -475,6 +794,7 @@
   function layout() {
     markers.innerHTML = "";
     anns.forEach(function (a) {
+      if (isLost(a)) return; // no confident marker for a lost anchor
       var r = targetRect(a);
       if (r) mark(a.kind, String(a.n), r);
     });
@@ -492,6 +812,8 @@
 
   // ---------- toolbar ----------
   var listEl, modeEl, bar, submitBtn, statusEl;
+  var inflightEl, inflightHead, inflightList;
+  var IF_OPEN_KEY = "hrIfOpen";
   function updateSubmit() {
     if (!submitBtn) return;
     submitBtn.disabled = !anns.length;
@@ -517,16 +839,21 @@
       return;
     }
     anns.forEach(function (a) {
-      var item = el("div", { class: "hr-item k-" + a.kind, title: "Scroll to target" });
+      var item = el("div", { class: "hr-item k-" + a.kind,
+                             title: isForeign(a) ? "Open " + pageOf(a.anchor) : "Scroll to target" });
       var q = a.anchor.quote || a.anchor.snippet || a.anchor.selector || "";
       item.appendChild(el("span", { class: "hr-num" }, String(a.n)));
       var meta = el("div", { class: "hr-meta" });
       meta.appendChild(el("div", { class: "hr-kind" }, a.kind));
       meta.appendChild(el("div", { class: "hr-q" }, escapeHtml(q.replace(/\s+/g, " ").slice(0, 80))));
       if (a.note) meta.appendChild(el("div", { class: "hr-note" }, escapeHtml(a.note)));
-      // anchor lost (e.g. that region changed in the last round): no marker is
-      // drawn, so tell the user rather than let them submit a stale anchor
-      if (!a._t || !a._t.isConnected) {
+      if (isForeign(a)) {
+        // anchored to another page of the review — click opens that page
+        meta.appendChild(el("div", { class: "hr-page-tag" },
+          escapeHtml(pageOf(a.anchor))));
+      } else if (isLost(a)) {
+        // anchor lost (e.g. that region changed in the last round): no marker
+        // is drawn, so tell the user rather than let them submit a stale anchor
         meta.appendChild(el("div", { class: "hr-lost" },
           "anchor not found on the current page — remove (×) and re-add"));
       }
@@ -540,9 +867,44 @@
       rm.onclick = function (e) { e.stopPropagation(); remove(a.id); };
       item.appendChild(rm);
       item.onclick = function () {
+        if (isForeign(a)) { location.href = "/" + encodeURI(pageOf(a.anchor)); return; }
         if (a._t && a._t.scrollIntoView) a._t.scrollIntoView({ block: "center", behavior: "smooth" });
       };
       listEl.appendChild(item);
+    });
+  }
+  // Submitted-but-not-yet-applied items, visible (collapsed by default) until
+  // the agent's ack marks their round applied — so the user can re-read what's
+  // in flight and catch a mis-marked edit early.
+  function renderInflight() {
+    if (!inflightEl) return;
+    var total = 0;
+    inflight.forEach(function (g) { total += g.items.length; });
+    inflightEl.style.display = total ? "" : "none";
+    if (!total) return;
+    var open = false;
+    try { open = sessionStorage.getItem(IF_OPEN_KEY) === "1"; } catch (e) {}
+    inflightHead.textContent = (open ? "▾" : "▸") + " In progress (" + total + ") — applying…";
+    inflightList.style.display = open ? "" : "none";
+    if (!open) return;
+    inflightList.innerHTML = "";
+    inflight.forEach(function (g) {
+      g.items.forEach(function (it) {
+        var item = el("div", { class: "hr-item hr-if-item k-" + it.kind });
+        var a = it.anchor || {};
+        var q = a.quote || a.snippet || a.selector || "";
+        item.appendChild(el("span", { class: "hr-num" }, String(it.n)));
+        var meta = el("div", { class: "hr-meta" });
+        meta.appendChild(el("div", { class: "hr-kind" }, it.kind));
+        meta.appendChild(el("div", { class: "hr-q" },
+          escapeHtml(q.replace(/\s+/g, " ").slice(0, 80))));
+        if (it.note) meta.appendChild(el("div", { class: "hr-note" }, escapeHtml(it.note)));
+        if (pageOf(a) !== PAGE) {
+          meta.appendChild(el("div", { class: "hr-page-tag" }, escapeHtml(pageOf(a))));
+        }
+        item.appendChild(meta);
+        inflightList.appendChild(item);
+      });
     });
   }
   function escapeHtml(s) {
@@ -573,25 +935,51 @@
     modeEl.className = mode === "annotate" && tool ? "k-" + tool : "";
   }
 
+  var submitArmed = null;
   async function submit() {
     if (!anns.length) { toast("Nothing to submit"); return; }
+    // lost anchors describe content that no longer exists on this page —
+    // hold them back (arm-to-confirm) instead of submitting stale targets
+    var lost = anns.filter(isLost);
+    var good = anns.filter(function (a) { return !isLost(a); });
+    if (lost.length && !good.length) {
+      toast("All pending annotations lost their anchors — remove (×) and re-add.");
+      return;
+    }
+    if (lost.length && !submitArmed) {
+      submitArmed = setTimeout(function () { submitArmed = null; }, 3500);
+      toast(lost.length + " lost-anchor annotation" + (lost.length > 1 ? "s" : "") +
+        " will be held back — click Submit again to send the other " + good.length + ".", 3500);
+      return;
+    }
+    clearTimeout(submitArmed);
+    submitArmed = null;
     var payload = {
-      annotations: anns.map(function (a) {
+      annotations: good.map(function (a) {
         return { id: a.id, kind: a.kind, anchor: a.anchor, note: a.note };
       })
     };
+    submitBtn.disabled = true; // no double-submit while the POST is in flight
+    submitBtn.textContent = "Submitting…";
+    var round = 0;
     try {
       var r = await post("submit", payload);
       if (!r.ok) throw new Error("HTTP " + r.status);
-    } catch (err) { toast("Submit failed: " + err); return; }
+      round = ((await r.json()) || {}).round || 0;
+    } catch (err) { toast("Submit failed: " + err); updateSubmit(); return; }
     // optimistic: the poll confirms within a second
     progress.in_progress += payload.annotations.length;
-    anns = [];
+    inflight.push({ round: round, items: good.map(function (a) {
+      return { n: a.n, kind: a.kind, anchor: a.anchor, note: a.note };
+    }) });
+    persistInflight();
+    anns = lost; // held-back items stay in the panel for re-adding
     persist();
     renderList();
+    renderInflight();
     layout();
     setBrowse();
-    toast("Submitted — the agent is applying edits; the page will refresh.", 9000);
+    toast("Submitted — the agent is applying edits; the page refreshes when the round is done.", 9000);
   }
 
   var finishArmed = null;
@@ -603,9 +991,17 @@
       return;
     }
     clearTimeout(finishArmed);
-    try { await post("finish", {}); } catch (e) {}
+    var resp = null;
+    try { resp = await post("finish", {}); } catch (e) {}
+    if (!resp || !resp.ok) {
+      // don't claim completion the agent never heard about
+      toast("Finish failed — the review server is unreachable. Try again, or just close the tab.", 5000);
+      return;
+    }
     anns = [];
+    inflight = [];
     persist();
+    persistInflight();
     bar.innerHTML = '<div id="hr-empty">Review complete. You can close this tab.</div>';
   }
 
@@ -680,15 +1076,38 @@
   }
 
   // ---------- live reload + thread refresh ----------
-  var baseMtime = null;
+  // One reload per round: while a round is in flight (submitted, not yet
+  // acked) file changes are held, and the agent's ack releases a single
+  // reload — the user never sees a half-applied round. A 30s-stable mtime
+  // forces the reload anyway in case the agent died after saving; edits made
+  // outside any round (e.g. from a thread request) reload immediately.
+  var baseMtime = null, lastMtime = null, lastChangeAt = 0, appliedBase = null;
   setInterval(function () {
-    fetch(API + "mtime", { cache: "no-store" }).then(function (r) { return r.json(); })
+    fetch(API + "mtime?page=" + encodeURIComponent(PAGE), { cache: "no-store" })
+      .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (baseMtime === null) baseMtime = d.mtime;
-        else if (d.mtime > baseMtime) { location.reload(); return; }
+        var now = Date.now();
+        var applied = d.applied || 0;
+        if (baseMtime === null) {
+          baseMtime = d.mtime; lastMtime = d.mtime;
+          lastChangeAt = now; appliedBase = applied;
+        }
+        if (d.mtime !== lastMtime) { lastMtime = d.mtime; lastChangeAt = now; }
+        var inFlight = (d.in_progress || 0) > 0;
+        if (d.mtime > baseMtime &&
+            (!inFlight || applied > appliedBase || now - lastChangeAt > 30000)) {
+          location.reload();
+          return;
+        }
         if (d.rev !== undefined && d.rev !== lastRev) fetchThreads();
         progress.in_progress = d.in_progress || 0;
         progress.completed = d.completed || 0;
+        var kept = inflight.filter(function (g) { return g.round > applied; });
+        if (kept.length !== inflight.length) {
+          inflight = kept;
+          persistInflight();
+          renderInflight();
+        }
         renderStatus();
       }).catch(function () {});
   }, 1000);
@@ -700,6 +1119,9 @@
       "<span class=\"hr-tt\">HTML Review</span>" +
       "<span class=\"hr-title-r\"><span id=\"hr-mode\">browsing</span>" +
       "<button id=\"hr-theme\" type=\"button\">☾</button></span>"));
+    var pageLine = el("div", { id: "hr-page", title: PAGE });
+    pageLine.textContent = PAGE + (PAGE === TARGET ? "" : "  (linked page)");
+    bar.appendChild(pageLine);
     var labels = { comment: "Comment", custom: "Custom", replace: "Replace",
                    "delete": "Delete", insert: "Insert" };
     function toolButton(t) {
@@ -718,6 +1140,20 @@
     bar.appendChild(row2);
     listEl = el("div", { id: "hr-list" });
     bar.appendChild(listEl);
+    inflightEl = el("div", { id: "hr-inflight" });
+    inflightHead = el("div", { id: "hr-if-head",
+                               title: "Submitted, awaiting the agent" });
+    inflightHead.onclick = function () {
+      try {
+        sessionStorage.setItem(IF_OPEN_KEY,
+          sessionStorage.getItem(IF_OPEN_KEY) === "1" ? "0" : "1");
+      } catch (e) {}
+      renderInflight();
+    };
+    inflightList = el("div", { id: "hr-if-list" });
+    inflightEl.appendChild(inflightHead);
+    inflightEl.appendChild(inflightList);
+    bar.appendChild(inflightEl);
     var actions = el("div", { id: "hr-actions" });
     submitBtn = el("button", { id: "hr-submit" }, "Submit");
     submitBtn.onclick = submit;
@@ -738,8 +1174,11 @@
     document.body.appendChild(bar);
     modeEl = bar.querySelector("#hr-mode");
     restoreAnns();
+    restoreInflight();
     renderList();
+    renderInflight();
     fetchThreads();
+    fetchSource();
     layout();
     restorePos(bar);
     makeDraggable(bar, bar.querySelector("#hr-title"));

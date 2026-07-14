@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Local review server for the html-review skill.
 
-Serves a single local HTML file with an annotation overlay injected, collects
+Serves a local HTML file with an annotation overlay injected, collects
 suggested edits/comments from the browser, and exposes them to the agent.
+Sibling .html files under the reviewed file's directory are served with the
+overlay injected too, so a review can span linked pages; annotations carry a
+`page` path naming the file they belong to.
 
 Subcommands:
   serve --file PATH --state DIR [--port N] [--idle-timeout S]
@@ -13,7 +16,9 @@ Subcommands:
         Block until the next event; print one JSON line. --ack marks rounds
         <= N as applied first (pass your round cursor after saving a round's
         edits), folding the acknowledgement into the wait relaunch so it
-        costs no extra agent step. Events:
+        costs no extra agent step. The ack also releases the browser's held
+        reload — the page refreshes once per applied round, not on every
+        save. Events:
         {"event":"submitted","round":N,"annotations":[...]} — a batch of edits
           (rounds submitted since N are merged, oldest first);
         {"event":"comments","seq":M,"threads":[...]} — comment threads with
@@ -22,6 +27,11 @@ Subcommands:
   reply --state DIR --thread ID --text TEXT
         Post an agent reply into a comment thread. The overlay picks it up
         within about a second; no file save or reload is involved.
+  revert --state DIR --round N
+        Restore every file referenced by round N from the snapshots the
+        server took at submission time (i.e. each file as it was before
+        round N was applied). Later rounds' changes to those files are
+        discarded too — the semantics are "this file, pre-round-N".
   ack   --state DIR --round N
         Standalone form of --ack, for acknowledging without waiting. The
         overlay's status line uses the applied marker to move items from
@@ -42,20 +52,27 @@ be forgeable by other local processes or cross-origin pages.
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import secrets
+import shutil
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = "/__review__/"
+# Serializes read-modify-write cycles on state.json/threads.json across the
+# ThreadingHTTPServer handler threads; without it an ack racing a submit can
+# clobber the freshly appended round.
+LOCK = threading.Lock()
 
 
 def state_path(d):
@@ -138,11 +155,21 @@ def cmd_serve(args):
         # read per request so a running review always serves the current overlay
         return open(os.path.join(HERE, name)).read()
 
-    def inject(html):
-        tag = ('<link rel="stylesheet" href="/__review__/overlay.css">'
-               '<script src="/__review__/overlay.js" defer></script>')
+    def inject(html, page):
+        tag = ("<script>window.__hrPage=%s;window.__hrTarget=%s;</script>"
+               '<link rel="stylesheet" href="/__review__/overlay.css">'
+               '<script src="/__review__/overlay.js" defer></script>'
+               % (json.dumps(page), json.dumps(target_name)))
         i = html.lower().rfind("</body>")
         return html + tag if i == -1 else html[:i] + tag + html[i:]
+
+    def page_file(page):
+        # resolve a page path (or raw request path) to a file under target_dir
+        cand = os.path.normpath(
+            os.path.join(target_dir, unquote(page or target_name).lstrip("/")))
+        if not cand.startswith(target_dir + os.sep):
+            return None
+        return cand if os.path.isfile(cand) else None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -158,15 +185,22 @@ def cmd_serve(args):
             self.end_headers()
             self.wfile.write(body)
 
+        def _host_ok(self):
+            # DNS-rebinding guard: a hostile page pointing an attacker-owned
+            # domain at 127.0.0.1 arrives with a foreign Host header.
+            h = self.headers.get("Host") or ""
+            if h.startswith("["):
+                h = h[1:h.index("]")] if "]" in h else h[1:]
+            else:
+                h = h.split(":", 1)[0]
+            return h.lower() in ("localhost", "127.0.0.1", "::1")
+
         def do_GET(self):
             last_activity["t"] = time.time()
-            path = urlparse(self.path).path
-            if path == "/" or path == "/" + target_name:
-                try:
-                    html = open(target, encoding="utf-8", errors="replace").read()
-                except FileNotFoundError:
-                    return self._send(404, "file gone")
-                return self._send(200, inject(html))
+            if not self._host_ok():
+                return self._send(403, "forbidden")
+            u = urlparse(self.path)
+            path = "/" + target_name if u.path == "/" else u.path
             if path == PREFIX + "overlay.js":
                 return self._send(200, overlay_asset("overlay.js"),
                                   "application/javascript; charset=utf-8")
@@ -174,12 +208,15 @@ def cmd_serve(args):
                 return self._send(200, overlay_asset("overlay.css"),
                                   "text/css; charset=utf-8")
             if path == PREFIX + "mtime":
+                page = (parse_qs(u.query).get("page") or [target_name])[0]
                 try:
-                    m = os.path.getmtime(target)
+                    m = os.path.getmtime(page_file(page) or target)
                 except OSError:
                     m = 0
                 th = read_json(threads_path(state_dir), EMPTY_THREADS)
-                # piggyback progress counts on the 1s poll for the status line
+                # piggyback progress counts on the 1s poll for the status
+                # line; `applied` also clears the panel's in-progress section
+                # and releases the held reload (one reload per round)
                 st = read_json(state_path(state_dir), {})
                 applied = int(st.get("applied", 0))
                 in_prog = done = 0
@@ -190,15 +227,41 @@ def cmd_serve(args):
                     else:
                         in_prog += n
                 return self._send(200, json.dumps(
-                    {"mtime": m, "rev": th.get("rev", 0),
+                    {"mtime": m, "rev": th.get("rev", 0), "applied": applied,
                      "in_progress": in_prog, "completed": done}),
+                    "application/json")
+            if path == PREFIX + "source":
+                # raw page source, so the overlay can stamp anchors with
+                # exact file offsets at capture time
+                page = (parse_qs(u.query).get("page") or [target_name])[0]
+                f = page_file(page)
+                if not f:
+                    return self._send(404, json.dumps({"error": "no such page"}),
+                                      "application/json")
+                try:
+                    m = os.path.getmtime(f)
+                    text = open(f, encoding="utf-8", errors="replace").read()
+                except OSError:
+                    return self._send(404, json.dumps({"error": "unreadable"}),
+                                      "application/json")
+                # hash of the text as both sides see it (post newline
+                # translation) — anchors carry it so staleness is decidable
+                sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                return self._send(200, json.dumps(
+                    {"text": text, "mtime": m, "sha256": sha}),
                     "application/json")
             if path == PREFIX + "threads":
                 th = read_json(threads_path(state_dir), EMPTY_THREADS)
                 return self._send(200, json.dumps(th), "application/json")
-            # Serve sibling assets (relative images/css) from the file's directory.
-            cand = os.path.normpath(os.path.join(target_dir, path.lstrip("/")))
-            if cand.startswith(target_dir + os.sep) and os.path.isfile(cand):
+            # Serve files from the reviewed file's directory. Sibling .html
+            # pages get the overlay injected too, so navigating a multi-page
+            # document never silently leaves review mode.
+            cand = page_file(path)
+            if cand:
+                if cand.endswith((".html", ".htm")):
+                    rel = os.path.relpath(cand, target_dir).replace(os.sep, "/")
+                    html = open(cand, encoding="utf-8", errors="replace").read()
+                    return self._send(200, inject(html, rel))
                 ctype = mimetypes.guess_type(cand)[0] or "application/octet-stream"
                 with open(cand, "rb") as f:
                     return self._send(200, f.read(), ctype)
@@ -206,8 +269,12 @@ def cmd_serve(args):
 
         def do_POST(self):
             last_activity["t"] = time.time()
+            if not self._host_ok():
+                return self._send(403, json.dumps({"ok": False, "error": "bad host"}),
+                                  "application/json")
             path = urlparse(self.path).path
-            if self.headers.get("X-Review-Token") != token:
+            if not hmac.compare_digest(self.headers.get("X-Review-Token") or "",
+                                       token):
                 return self._send(403, json.dumps({"ok": False, "error": "bad token"}),
                                   "application/json")
             length = int(self.headers.get("Content-Length") or 0)
@@ -217,15 +284,36 @@ def cmd_serve(args):
                     payload = json.loads(raw or b"{}")
                 except json.JSONDecodeError:
                     return self._send(400, json.dumps({"ok": False}), "application/json")
-                st = read_json(state_path(state_dir), {"round": 0, "rounds": []})
-                st["round"] = int(st.get("round", 0)) + 1
-                st["status"] = "active"
-                st.setdefault("rounds", []).append({
-                    "round": st["round"],
-                    "annotations": payload.get("annotations", []),
-                    "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                })
-                write_json(state_path(state_dir), st)
+                with LOCK:
+                    st = read_json(state_path(state_dir), {"round": 0, "rounds": []})
+                    st["round"] = int(st.get("round", 0)) + 1
+                    st["status"] = "active"
+                    # Snapshot every file this round's anchors reference, now,
+                    # before the agent has seen the round — automatic rollback
+                    # that doesn't depend on agent discipline. Consumed by the
+                    # `revert` subcommand.
+                    snap_dir = os.path.join(state_dir, "snap")
+                    os.makedirs(snap_dir, exist_ok=True)
+                    pages = {(a.get("anchor") or {}).get("page") or target_name
+                             for a in payload.get("annotations", [])}
+                    snaps = {}
+                    for p in sorted(pages):
+                        f = page_file(p)
+                        if not f:
+                            continue
+                        name = "round-%d-%s" % (st["round"], p.replace("/", "_"))
+                        try:
+                            shutil.copy2(f, os.path.join(snap_dir, name))
+                            snaps[p] = name
+                        except OSError:
+                            pass
+                    st.setdefault("rounds", []).append({
+                        "round": st["round"],
+                        "annotations": payload.get("annotations", []),
+                        "snapshots": snaps,
+                        "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    })
+                    write_json(state_path(state_dir), st)
                 return self._send(200, json.dumps({"ok": True, "round": st["round"]}),
                                   "application/json")
             if path == PREFIX + "ack":
@@ -233,15 +321,17 @@ def cmd_serve(args):
                     payload = json.loads(raw or b"{}")
                 except json.JSONDecodeError:
                     return self._send(400, json.dumps({"ok": False}), "application/json")
-                st = read_json(state_path(state_dir), {"round": 0, "rounds": []})
-                st["applied"] = max(int(st.get("applied", 0)),
-                                    int(payload.get("round") or 0))
-                write_json(state_path(state_dir), st)
+                with LOCK:
+                    st = read_json(state_path(state_dir), {"round": 0, "rounds": []})
+                    st["applied"] = max(int(st.get("applied", 0)),
+                                        int(payload.get("round") or 0))
+                    write_json(state_path(state_dir), st)
                 return self._send(200, json.dumps({"ok": True}), "application/json")
             if path == PREFIX + "finish":
-                st = read_json(state_path(state_dir), {"round": 0})
-                st["status"] = "finished"
-                write_json(state_path(state_dir), st)
+                with LOCK:
+                    st = read_json(state_path(state_dir), {"round": 0})
+                    st["status"] = "finished"
+                    write_json(state_path(state_dir), st)
                 self._send(200, json.dumps({"ok": True}), "application/json")
                 threading.Timer(1.0, lambda: os._exit(0)).start()
                 return
@@ -251,35 +341,38 @@ def cmd_serve(args):
                 except json.JSONDecodeError:
                     return self._send(400, json.dumps({"ok": False}), "application/json")
                 tp = threads_path(state_dir)
-                th = read_json(tp, dict(EMPTY_THREADS))
                 now = time.strftime("%Y-%m-%dT%H:%M:%S")
                 tid = payload.get("id")
                 text = (payload.get("text") or "").strip()
-                if path == PREFIX + "thread/dismiss":
-                    kept = [t for t in th["threads"] if t["id"] != tid]
-                    if len(kept) == len(th["threads"]):
-                        return self._send(404, json.dumps({"ok": False}), "application/json")
-                    th["threads"] = kept
-                else:
-                    if not text:
-                        return self._send(400, json.dumps({"ok": False}), "application/json")
-                    if path == PREFIX + "thread" and not tid:
-                        th["counter"] = int(th.get("counter", 0)) + 1
-                        t = {"id": "t%d" % th["counter"], "n": th["counter"],
-                             "anchor": payload.get("anchor"), "messages": []}
-                        th["threads"].append(t)
-                        tid = t["id"]
-                    else:
-                        t = next((x for x in th["threads"] if x["id"] == tid), None)
-                        if t is None:
+                with LOCK:
+                    th = read_json(tp, dict(EMPTY_THREADS))
+                    if path == PREFIX + "thread/dismiss":
+                        kept = [t for t in th["threads"] if t["id"] != tid]
+                        if len(kept) == len(th["threads"]):
                             return self._send(404, json.dumps({"ok": False}),
                                               "application/json")
-                    who = "agent" if path == PREFIX + "reply" else "user"
-                    t["messages"].append({"who": who, "text": text, "at": now})
-                    if who == "user":
-                        th["seq"] = int(th.get("seq", 0)) + 1
-                th["rev"] = int(th.get("rev", 0)) + 1
-                write_json(tp, th)
+                        th["threads"] = kept
+                    else:
+                        if not text:
+                            return self._send(400, json.dumps({"ok": False}),
+                                              "application/json")
+                        if path == PREFIX + "thread" and not tid:
+                            th["counter"] = int(th.get("counter", 0)) + 1
+                            t = {"id": "t%d" % th["counter"], "n": th["counter"],
+                                 "anchor": payload.get("anchor"), "messages": []}
+                            th["threads"].append(t)
+                            tid = t["id"]
+                        else:
+                            t = next((x for x in th["threads"] if x["id"] == tid), None)
+                            if t is None:
+                                return self._send(404, json.dumps({"ok": False}),
+                                                  "application/json")
+                        who = "agent" if path == PREFIX + "reply" else "user"
+                        t["messages"].append({"who": who, "text": text, "at": now})
+                        if who == "user":
+                            th["seq"] = int(th.get("seq", 0)) + 1
+                    th["rev"] = int(th.get("rev", 0)) + 1
+                    write_json(tp, th)
                 return self._send(200, json.dumps({"ok": True, "id": tid}),
                                   "application/json")
             return self._send(404, "not found")
@@ -323,7 +416,10 @@ def cmd_url(args):
     deadline = time.time() + args.timeout
     while time.time() < deadline:
         info = read_json(sp)
-        if info and info.get("url"):
+        # a stale server.json from a crashed server would hand out a dead
+        # URL instantly — require the recorded pid to be alive
+        pid = (info or {}).get("pid")
+        if info and info.get("url") and pid and process_alive(pid):
             tok = read_token(state_dir)
             print(info["url"] + ("/?t=" + tok if tok else "/"))
             return
@@ -355,7 +451,11 @@ def cmd_wait(args):
                 anns = [a for r in rounds for a in r.get("annotations", [])]
                 print(json.dumps({"event": "submitted",
                                   "round": max(int(r["round"]) for r in rounds),
-                                  "annotations": anns}))
+                                  "annotations": anns,
+                                  # boundaries preserved for per-round revert
+                                  "rounds": [{"round": int(r.get("round", 0)),
+                                              "annotations": r.get("annotations", [])}
+                                             for r in rounds]}))
                 return
             if st.get("status") == "finished":
                 print(json.dumps({"event": "finished"}))
@@ -404,6 +504,34 @@ def cmd_ack(args):
         sys.exit(f"ack failed: {e}")
 
 
+def cmd_revert(args):
+    state_dir = os.path.abspath(args.state)
+    st = read_json(state_path(state_dir)) or {}
+    rec = next((r for r in st.get("rounds", [])
+                if int(r.get("round", 0)) == args.round), None)
+    if rec is None:
+        sys.exit(f"no such round: {args.round}")
+    snaps = rec.get("snapshots") or {}
+    if not snaps:
+        sys.exit(f"no snapshots recorded for round {args.round}")
+    info = read_json(server_path(state_dir)) or {}
+    target = info.get("file")
+    if not target:
+        sys.exit("server.json missing the reviewed file path")
+    tdir = os.path.dirname(os.path.abspath(target))
+    for page, name in sorted(snaps.items()):
+        snap = os.path.join(state_dir, "snap", name)
+        dst = os.path.normpath(os.path.join(tdir, page))
+        if not (dst == os.path.abspath(target) or dst.startswith(tdir + os.sep)):
+            print(f"skipped {page}: outside the reviewed directory")
+            continue
+        if not os.path.isfile(snap):
+            print(f"skipped {page}: snapshot missing")
+            continue
+        shutil.copy2(snap, dst)
+        print(f"restored {page} to its pre-round-{args.round} state")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -438,6 +566,11 @@ def main():
     a.add_argument("--state", required=True)
     a.add_argument("--round", type=int, required=True)
     a.set_defaults(func=cmd_ack)
+
+    v = sub.add_parser("revert")
+    v.add_argument("--state", required=True)
+    v.add_argument("--round", type=int, required=True)
+    v.set_defaults(func=cmd_revert)
 
     args = ap.parse_args()
     args.func(args)

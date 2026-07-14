@@ -72,6 +72,17 @@
 #hr-mode.k-delete  { color: #dc2626; }
 #hr-mode.k-insert  { color: #15803d; }
 
+/* current page of a multi-page review */
+#hr-page {
+  margin-top: -4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: #8b949e;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 #hr-toolbar .hr-row {
   display: flex;
   gap: 6px;
@@ -197,6 +208,44 @@
   color: #8b949e;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+
+/* submitted-but-not-yet-applied items — visible until the round's ack */
+#hr-inflight { border-top: 1px solid #eef0f2; padding-top: 6px; }
+#hr-if-head {
+  font-size: 10px;
+  font-weight: 600;
+  color: #8b949e;
+  cursor: pointer;
+  user-select: none;
+}
+#hr-if-head:hover { color: #57606a; }
+#hr-if-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  max-height: 24vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #d0d4d8 transparent;
+}
+#hr-if-list::-webkit-scrollbar { width: 6px; }
+#hr-if-list::-webkit-scrollbar-thumb { background: #d0d4d8; border-radius: 3px; }
+#hr-if-list::-webkit-scrollbar-track { background: transparent; }
+.hr-if-item { opacity: .55; cursor: default; }
+.hr-if-item:hover { background: #fafbfc; }
+
+/* page tag on items anchored to another page of a multi-page review */
+.hr-page-tag {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+  color: #57606a;
+  background: #eef0f2;
+  border-radius: 3px;
+  padding: 0 4px;
+  margin-top: 2px;
 }
 
 /* marker layer drawn over the page */
@@ -457,6 +506,14 @@ body.hr-dark .hr-item .hr-note { color: #dfe3e8; }
 body.hr-dark .hr-item .hr-lost { color: #f87171; }
 body.hr-dark .hr-item .hr-ed:hover { color: #dfe3e8; }
 body.hr-dark #hr-status { border-top-color: #2a3038; color: #7d8590; }
+body.hr-dark #hr-page { color: #7d8590; }
+body.hr-dark #hr-inflight { border-top-color: #2a3038; }
+body.hr-dark #hr-if-head { color: #7d8590; }
+body.hr-dark #hr-if-head:hover { color: #9aa3ad; }
+body.hr-dark #hr-if-list { scrollbar-color: #3a424c transparent; }
+body.hr-dark #hr-if-list::-webkit-scrollbar-thumb { background: #3a424c; }
+body.hr-dark .hr-if-item:hover { background: #22272e; }
+body.hr-dark .hr-page-tag { color: #9aa3ad; background: #2a3038; }
 
 body.hr-dark #hr-list { scrollbar-color: #3a424c transparent; }
 body.hr-dark #hr-list::-webkit-scrollbar-thumb { background: #3a424c; }

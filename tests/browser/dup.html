@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html><head><title>dup</title></head><body>
+<!-- Duplicate re-anchoring test, driven across reloads by the orchestrator:
+     gen 1 marks the MIDDLE of three identical paragraphs (whole-node
+     selection, so prefix/suffix are empty — the historical bug trigger).
+     The orchestrator then shifts offsets (gen 2 must re-anchor to the same
+     occurrence) and deletes the first duplicate (gen 3 must read as lost,
+     never as a silent first-occurrence match). Results go out via threads. -->
+<p>dup line here</p>
+<p>dup line here</p>
+<p>dup line here</p>
+<script>
+var gen = parseInt(sessionStorage.getItem("g6") || "0", 10) + 1;
+sessionStorage.setItem("g6", String(gen));
+function report(txt) {
+  var tok = new URLSearchParams(location.search).get("t") || sessionStorage.getItem("hrToken");
+  fetch("/__review__/thread", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-Review-Token": tok },
+    body: JSON.stringify({ anchor: { page: "dup.html", type: "element", tag: "p" }, text: txt }) });
+}
+window.addEventListener("load", function () {
+  setTimeout(function () {
+    if (gen === 1) {
+      document.querySelector("#hr-toolbar .hr-delete").click();
+      var tn = document.querySelectorAll("p")[1].firstChild;
+      var rg = document.createRange(); rg.setStart(tn, 0); rg.setEnd(tn, tn.textContent.length);
+      var sel = getSelection(); sel.removeAllRanges(); sel.addRange(rg);
+      document.querySelectorAll("p")[1].dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }));
+      setTimeout(function () {
+        var a = JSON.parse(sessionStorage.getItem("hrAnns") || "[]")[0] || {};
+        report("GEN1 occ=" + (a.anchor && a.anchor.occ) +
+               " start=" + (a.anchor && a.anchor.src && a.anchor.src.start));
+      }, 1200);
+    } else {
+      setTimeout(function () {
+        var a = JSON.parse(sessionStorage.getItem("hrAnns") || "[]")[0] || {};
+        var lost = !!document.querySelector("#hr-list .hr-lost");
+        var markers = document.querySelectorAll("#hr-markers .hr-box").length;
+        report("GEN" + gen + " start=" + (a.anchor && a.anchor.src && a.anchor.src.start) +
+               " lost=" + lost + " markers=" + markers);
+      }, 1500);
+    }
+  }, 400);
+});
+</script>
+</body></html>

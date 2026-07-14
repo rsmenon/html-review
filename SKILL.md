@@ -4,7 +4,8 @@ description: >
   Open a local HTML file in a lightweight local server with an annotation
   overlay, let the user mark suggested edits (additions, deletions, replacements)
   and leave comments on selected text or elements, then apply their submitted
-  feedback to the file in place. Use when asked to "review this HTML page",
+  feedback to the file in place. Linked sibling pages carry the overlay too,
+  so a review can span a multi-page document. Use when asked to "review this HTML page",
   "let me comment on this report/dashboard", "mark up this HTML", "open this for
   review", "annotate this page", or when the user invokes /html-review with a
   path to an .html file. Not for authoring or restyling a page from scratch —
@@ -16,8 +17,11 @@ description: >
 An interactive review loop for a local HTML file. A small Python server serves
 the page with an annotation overlay injected. The user marks suggested edits
 (Custom / Replace / Delete / Insert), then clicks **Submit**; you apply that
-feedback to the source file in place. Saving the file live-reloads the browser
-into a fresh round. Separately, the user can start **comment threads** (the
+feedback to the source files in place. The browser reloads once per round —
+your ack, sent after the round's edits are saved, releases it. If the reviewed
+page links to other HTML files in its directory, those pages carry the overlay
+too: one review (and one round) can span several pages, and each annotation
+names the page it was made on. Separately, the user can start **comment threads** (the
 Comment tool) on selected text or elements — those are discussion, not edits.
 Threads render as cards in the page's right margin, tied to the anchored
 content by a thin leader line; you reply into the thread and the card updates
@@ -28,9 +32,16 @@ live, with no file change involved. The loop ends when the user clicks
 
 - The path to a local `.html` file (the only required input). If none was given,
   ask for it. Resolve it to an absolute path before launching.
-- Edits are applied to the file in place and `delete`/`replace` are
-  destructive. If the file isn't under version control, copy it aside before
-  the first round so a bad round can be rolled back.
+- Edits are applied to the files in place and `delete`/`replace` are
+  destructive. Rollback is automatic: at every submission the server
+  snapshots each file the round's anchors reference into `$STATE/snap/`.
+  If the user asks to revert a round, run
+  `python3 "$SKILL_DIR/server.py" revert --state "$STATE" --round <N>`
+  (restores those files to their pre-round-N state; later rounds' changes to
+  the same files are discarded too — say so in your summary). One gap: if a
+  note leads you to edit a file the round's anchors don't reference, snapshot
+  it yourself first (`cp` it into `$STATE/snap/round-<N>-<page, / as _>`).
+  Snapshots are deleted with `$STATE` when the review finishes.
 
 ## Run the loop
 
@@ -43,7 +54,7 @@ FILE="<absolute path to the .html file>"
 STATE="$(mktemp -d)"
 python3 "$SKILL_DIR/server.py" serve --file "$FILE" --state "$STATE"   # run in background
 URL="$(python3 "$SKILL_DIR/server.py" url --state "$STATE")"
-open "$URL"
+python3 -m webbrowser "$URL"   # cross-platform; `open`/`xdg-open` also fine
 ```
 
 Start `serve` with the Bash tool's background mode; it runs until the user
@@ -63,15 +74,19 @@ Run `wait` with the Bash tool's background mode as well — it blocks until the
 next event (up to 30 minutes), which outlives the foreground tool timeout, and
 you'll be notified when it completes. Its output is one JSON line:
 
-- `{"event":"submitted","round":N,"annotations":[...]}` — apply every annotation
-  to `$FILE` (see below), set `round = N`, then loop back to wait. The
-  `--ack <round>` on the wait call acknowledges the rounds you just applied,
-  which drives the status line at the bottom of the overlay panel — it moves
-  those items from "in progress" to "completed", so a user who batches ahead
-  of you can see what's still being worked on. Relaunch the wait as soon as
-  the edits are saved, before summarizing in chat. If the user submitted more
-  than once since your last wait, this includes all of those annotations,
-  oldest first. Saving the file auto-reloads the browser into the next round.
+- `{"event":"submitted","round":N,"annotations":[...],"rounds":[...]}` —
+  apply every annotation (see below), set `round = N`, then loop back to
+  wait. `annotations` merges everything submitted since your cursor, oldest
+  first; `rounds` carries the same items grouped by submission, which is the
+  granularity `revert` works at. The `--ack <round>` on the wait call
+  acknowledges the rounds you just applied — it moves the panel's "in
+  progress" items to "completed" and, importantly, **releases the browser
+  reload**: the page deliberately does not refresh on every save while a
+  round is in flight, so the user never sees a half-applied round. Relaunch
+  the wait (with the ack) as soon as the edits are saved, before summarizing
+  in chat — until you do, the user is still looking at the old page. If the
+  user submitted more than once since your last wait, this includes all of
+  those annotations, oldest first.
 - `{"event":"comments","seq":M,"threads":[...]}` — comment threads have new
   user messages. For each thread whose **last message is from the user**, post
   a reply:
@@ -96,15 +111,46 @@ you'll be notified when it completes. Its output is one JSON line:
   all survive the relaunch, so keep your `round` and `tseq` cursors as they
   are.
 
-Apply edits with Read/Edit on the source file between waits — do not restart the
-server. Each save triggers the live reload, so the user sees your changes in the
-next round.
+Apply edits with Read/Edit on the source files between waits — do not restart
+the server. Edits made outside a round (say, a change requested in a comment
+thread) reload the page on save; edits inside a round are shown when your ack
+lands.
 
 ## Applying annotations
 
 Each annotation is `{id, kind, anchor, note}`.
 
-`anchor` locates the target in the rendered page; map it to the **source file**:
+`anchor.page` names the page the annotation was made on, as a path relative
+to the reviewed file's directory (`report.html`, `sub/detail.html`; treat a
+missing `page` as the reviewed file itself). Resolve it against that directory
+to get the file to edit. One round may span several pages — group the round's
+annotations by page and work file by file.
+
+`anchor.src`, when present, pins the target in that file's **raw source**,
+stamped by the overlay at capture time and re-stamped after every reload:
+
+- `start`/`end` — exact offsets of the anchored text, in Unicode code points
+  into the file read as UTF-8 text (so Python's `text[start:end]` slices
+  them directly; they are not byte offsets). `sha` is the SHA-256 of that
+  same text at capture — if
+  `hashlib.sha256(open(f,encoding="utf-8",errors="replace").read().encode()).hexdigest()`
+  still equals it, the offsets are current; if not, treat them as hints only.
+  Either way, read the region around them and confirm it corresponds to the
+  quote (entities and inline tags make raw text differ from rendered text)
+  before editing. For `type:"element"` anchors, `pin: true` means the offsets
+  point at the element's first text run *inside* the element — read outward
+  from the pin for the element's opening and closing tags.
+- `matches: 0` — the anchored content is not in the file's static source
+  (generated by a script at runtime). Find the generating markup via
+  `selector`/`heading`. Never apply a destructive edit here without being
+  certain — ask instead.
+- `starts: [...]` with no `start`/`end` — the quote appears at several
+  offsets and couldn't be disambiguated; choose using `prefix`/`suffix`/
+  `selector`, or ask.
+- `src` missing/`null`, or the region at the offsets doesn't correspond —
+  fall back to the search heuristics below.
+
+The search fallback maps the rendered anchor to source by hand:
 
 - `type:"text"` — `quote` is the exact selected text, with `prefix`/`suffix` (up
   to ~48 chars of surrounding context) and `selector` (CSS path of the
@@ -117,16 +163,16 @@ Each annotation is `{id, kind, anchor, note}`.
 
 The rendered page can differ from the source: HTML entities (`&amp;`,
 `&nbsp;`), typographic quotes, and content generated by scripts at runtime.
-If a `quote` or `snippet` doesn't appear verbatim in the file, fall back to
-`selector` (and `heading`) to find the corresponding source region. Never
-apply a `delete` or `replace` on a fuzzy match — if you can't pin the anchor
-to the source confidently, ask the user instead of guessing.
+Never apply a `delete` or `replace` on a fuzzy match — if you can't pin the
+anchor to the source confidently, ask the user instead of guessing.
 
-All anchors in a round were captured against the same pre-edit file. Locate
-every anchor in the source before changing anything, then apply the edits in
-reverse document order (bottom-up), so earlier edits don't shift or destroy
-the text that later anchors match on. Re-check any anchor that overlaps a
-region you've already changed.
+All anchors in a round were captured against the same pre-edit files (the
+overlay re-stamps pending anchors after each reload; `src.mtime` and
+`src.sha` record the file version they describe). Locate every anchor in the source before
+changing anything, then apply each file's edits in reverse document order
+(descending offsets, bottom-up), so earlier edits don't shift or destroy the
+text that later anchors match on. Re-check any anchor that overlaps a region
+you've already changed.
 
 Act on `kind`:
 
@@ -138,8 +184,9 @@ Act on `kind`:
 - `replace` — replace the anchored text/element. If `note` is literal replacement
   content, use it; if it reads as an instruction, produce content that follows it.
 - `delete` — remove the anchored text or element (and now-empty wrappers).
-- `insert` — add new content immediately after the anchored element. `note`
-  describes what to add; author it on-brand.
+- `insert` — add new content immediately after the anchored element — or, for
+  a text anchor, immediately after the anchored text. `note` describes what
+  to add; author it on-brand.
 
 Whatever the document, match its own markup and styling for any content you
 write or replace: reuse its CSS variables, classes, and component idiom, and
@@ -165,9 +212,14 @@ persist the discussion as a callout/comment, and then author it on-brand.
 
 - Stdlib only — no pip installs. Requires `python3` and a browser.
 - The server binds `127.0.0.1` (auto-picks a free port from 8765) and serves
-  only the target file, its sibling assets, and the overlay. Nothing leaves the
-  machine. Submissions and thread posts require a per-session token carried in
-  the page URL, so other local processes and web pages can't forge feedback.
+  only files under the target's directory plus the overlay; sibling `.html`
+  pages are served with the overlay injected, so following in-document links
+  stays inside the review. Nothing leaves the machine. Requests with a
+  non-localhost `Host` header are refused (DNS-rebinding guard), and
+  submissions and thread posts require a per-session token carried in the
+  page URL, so other local processes and web pages can't forge feedback.
+- Submitted-but-unapplied items stay visible in a collapsible "In progress"
+  section of the panel until your ack marks their round applied.
 - The overlay's **Browse** button (or Escape) disarms annotation mode so the
   page's own links/tabs work normally; tool buttons re-arm it.
 - Unsubmitted annotations survive the live reload, so a save mid-annotation
