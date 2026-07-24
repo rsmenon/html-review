@@ -36,6 +36,16 @@ Subcommands:
         Standalone form of --ack, for acknowledging without waiting. The
         overlay's status line uses the applied marker to move items from
         "in progress" to "completed".
+  plan  --state DIR [--since N]
+        Partition the unapplied round(s) into per-file lanes and print a JSON
+        plan naming which lanes can be applied concurrently in sub-agents and
+        which must stay with the orchestrator. The safe unit of parallelism is
+        the file: concurrent workers on the same file would race on the same
+        bytes and shift each other's source offsets, so every annotation on a
+        page becomes one lane; distinct pages are independent lanes. A lane is
+        only handed to a sub-agent when it has no destructive edit on an
+        unresolved anchor (those need judgment). Mirrors `wait --since`: pass
+        the same round cursor you passed to `wait`.
 
 Annotation state passes through <DIR>/state.json and <DIR>/server.json.
 Comment threads live in <DIR>/threads.json, written only by the server
@@ -504,6 +514,122 @@ def cmd_ack(args):
         sys.exit(f"ack failed: {e}")
 
 
+# Notes whose language implies a decision shared across pages (a component,
+# palette, or convention that several edits must agree on). Different files
+# never clash on bytes, but they can drift on design — so when two or more
+# lanes touch a shared concern, the orchestrator settles it once before the
+# sub-agents fan out. Advisory only: it never blocks parallelism.
+SHARED_DESIGN_HINTS = (
+    "consistent", "consistency", "same as", "match the", "matches the",
+    "matching", "all pages", "every page", "throughout", "site-wide",
+    "sitewide", "everywhere", "global", "theme", "palette", "brand",
+    "style guide", "typography", "color scheme", "colour scheme",
+)
+
+# delete/replace destroy the anchored content; on a fuzzy anchor the skill
+# already says to ask rather than guess, so these can never be delegated blind.
+DESTRUCTIVE = ("delete", "replace")
+
+
+def annotation_resolved(ann):
+    """True when the anchor pins to an exact, unambiguous source span.
+
+    Such an edit is mechanical — a sub-agent can apply it from the offsets
+    alone. `matches: 0` (runtime-only content), a `starts` candidate list
+    (several possible offsets), or missing start/end all mean the anchor still
+    needs the search heuristics, i.e. judgment.
+    """
+    src = (ann.get("anchor") or {}).get("src")
+    if not isinstance(src, dict):
+        return False
+    if src.get("matches") == 0 or src.get("starts"):
+        return False
+    return isinstance(src.get("start"), int) and isinstance(src.get("end"), int)
+
+
+def plan_lanes(annotations, target_name):
+    """Partition a round's annotations into per-file lanes.
+
+    The file is the safe unit of parallelism: two workers editing one file
+    would race on the same bytes and shift each other's offsets, whereas edits
+    to different files never collide. So all annotations on a page collapse
+    into one lane (applied bottom-up by a single worker), and distinct pages
+    become lanes that can run at once. A lane is delegated to a sub-agent
+    unless it holds a destructive edit on an unresolved anchor, which the
+    orchestrator must resolve (or ask about) rather than guess in parallel.
+    """
+    by_page = {}
+    for ann in annotations:
+        page = (ann.get("anchor") or {}).get("page") or target_name
+        by_page.setdefault(page, []).append(ann)
+
+    lanes = []
+    for page in sorted(by_page):
+        anns = by_page[page]
+        items, risky, judgment = [], False, False
+        for a in anns:
+            kind = a.get("kind") or "custom"
+            resolved = annotation_resolved(a)
+            needs_confirmation = kind in DESTRUCTIVE and not resolved
+            risky = risky or needs_confirmation
+            judgment = judgment or kind == "custom" or not resolved
+            items.append({"id": a.get("id"), "kind": kind, "resolved": resolved,
+                          "needs_confirmation": needs_confirmation})
+        lanes.append({
+            "page": page,
+            "count": len(anns),
+            "annotations": items,
+            "strategy": "main-agent" if risky else "subagent",
+            "complexity": "needs-judgment" if judgment else "simple",
+        })
+    return lanes
+
+
+def build_plan(annotations, target_name):
+    lanes = plan_lanes(annotations, target_name)
+    subagent = [l["page"] for l in lanes if l["strategy"] == "subagent"]
+    main_agent = [l["page"] for l in lanes if l["strategy"] == "main-agent"]
+    design = [a.get("id") for a in annotations
+              if any(h in (a.get("note") or "").lower()
+                     for h in SHARED_DESIGN_HINTS)]
+    coordinate = design if len(lanes) > 1 and design else []
+    if not lanes:
+        summary = "No unapplied annotations to plan."
+    elif len(lanes) == 1:
+        summary = ("1 file in this round — nothing to parallelize; apply %s "
+                   "%s." % (lanes[0]["page"],
+                            "directly" if lanes[0]["strategy"] == "main-agent"
+                            else "in a single worker"))
+    else:
+        summary = ("%d files touched: %d can run concurrently in sub-agents "
+                   "(%s), %d need the orchestrator (%s)."
+                   % (len(lanes), len(subagent), ", ".join(subagent) or "none",
+                      len(main_agent), ", ".join(main_agent) or "none"))
+    if coordinate:
+        summary += (" Settle shared design first for %s (a cross-page concern)."
+                    % ", ".join(str(c) for c in coordinate))
+    return {
+        "annotations": len(annotations),
+        "lanes": lanes,
+        "parallel_lanes": len(subagent),
+        "subagent_pages": subagent,
+        "main_agent_pages": main_agent,
+        "coordinate_first": coordinate,
+        "summary": summary,
+    }
+
+
+def cmd_plan(args):
+    state_dir = os.path.abspath(args.state)
+    st = read_json(state_path(state_dir)) or {}
+    info = read_json(server_path(state_dir)) or {}
+    target_name = os.path.basename(info.get("file") or "") or "index.html"
+    annotations = [a for r in st.get("rounds", [])
+                   if int(r.get("round", 0)) > args.since
+                   for a in r.get("annotations", [])]
+    print(json.dumps(build_plan(annotations, target_name), indent=2))
+
+
 def cmd_revert(args):
     state_dir = os.path.abspath(args.state)
     st = read_json(state_path(state_dir)) or {}
@@ -571,6 +697,11 @@ def main():
     v.add_argument("--state", required=True)
     v.add_argument("--round", type=int, required=True)
     v.set_defaults(func=cmd_revert)
+
+    p = sub.add_parser("plan")
+    p.add_argument("--state", required=True)
+    p.add_argument("--since", type=int, default=0)
+    p.set_defaults(func=cmd_plan)
 
     args = ap.parse_args()
     args.func(args)

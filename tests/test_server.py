@@ -310,6 +310,45 @@ class ServerTest(unittest.TestCase):
         self.rv.proc.wait(timeout=5)  # server exits shortly after finish
         self.assertIsNotNone(self.rv.proc.poll())
 
+    # ---------- plan ----------
+
+    def test_plan_cli_partitions_unapplied_round(self):
+        self.rv.submit([
+            {"id": "a1", "kind": "replace", "note": "fix copy",
+             "anchor": {"page": "index.html", "type": "text",
+                        "src": {"matches": 1, "start": 3, "end": 8}}},
+            {"id": "a2", "kind": "delete",
+             "anchor": {"page": "index.html", "type": "text",
+                        "src": {"matches": 1, "start": 20, "end": 24}}},
+            {"id": "a3", "kind": "insert", "note": "add a footer",
+             "anchor": {"page": "detail.html", "type": "element",
+                        "src": {"matches": 1, "start": 0, "end": 4, "pin": True}}},
+            {"id": "a4", "kind": "replace", "note": "rewrite generated caption",
+             "anchor": {"page": "sub/deep.html", "type": "text",
+                        "src": {"matches": 0}}},
+        ])
+        out = self.rv.cli("plan", "--since", "0")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        plan = json.loads(out.stdout)
+        self.assertEqual(plan["annotations"], 4)
+        # index + detail run concurrently; the runtime-only replace does not
+        self.assertEqual(sorted(plan["subagent_pages"]),
+                         ["detail.html", "index.html"])
+        self.assertEqual(plan["main_agent_pages"], ["sub/deep.html"])
+        self.assertEqual(plan["parallel_lanes"], 2)
+
+    def test_plan_cli_since_skips_applied_rounds(self):
+        self.rv.submit([{"id": "old", "kind": "delete",
+                         "anchor": {"page": "index.html",
+                                    "src": {"matches": 1, "start": 0, "end": 4}}}])
+        self.rv.submit([{"id": "new", "kind": "insert",
+                         "anchor": {"page": "detail.html",
+                                    "src": {"matches": 1, "start": 0, "end": 4}}}])
+        plan = json.loads(self.rv.cli("plan", "--since", "1").stdout)
+        self.assertEqual(plan["annotations"], 1)
+        self.assertEqual([a["id"] for l in plan["lanes"]
+                          for a in l["annotations"]], ["new"])
+
     # ---------- revert ----------
 
     def test_revert_restores_pre_round_files(self):
@@ -332,6 +371,71 @@ class ServerTest(unittest.TestCase):
         out = self.rv.cli("revert", "--round", "9")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("no such round", out.stderr)
+
+
+class PlanUnitTest(unittest.TestCase):
+    """The partitioning logic in isolation (pure functions, no server)."""
+
+    def setUp(self):
+        sys.path.insert(0, ROOT)
+        import server
+        self.server = server
+
+    def test_resolved_vs_unresolved_anchors(self):
+        r = self.server.annotation_resolved
+        self.assertTrue(r({"anchor": {"src": {"matches": 1, "start": 3, "end": 8}}}))
+        self.assertFalse(r({"anchor": {"src": {"matches": 0}}}))  # runtime-only
+        self.assertFalse(r({"anchor": {"src": {"starts": [1, 9]}}}))  # ambiguous
+        self.assertFalse(r({"anchor": {}}))  # no src -> search fallback
+
+    def test_one_lane_per_file(self):
+        lanes = self.server.plan_lanes([
+            {"id": "a1", "kind": "delete",
+             "anchor": {"page": "a.html", "src": {"matches": 1, "start": 0, "end": 4}}},
+            {"id": "a2", "kind": "replace",
+             "anchor": {"page": "a.html", "src": {"matches": 1, "start": 9, "end": 12}}},
+            {"id": "a3", "kind": "insert",
+             "anchor": {"page": "b.html", "src": {"matches": 1, "start": 0, "end": 4}}},
+        ], "a.html")
+        self.assertEqual([l["page"] for l in lanes], ["a.html", "b.html"])
+        self.assertEqual(lanes[0]["count"], 2)
+        self.assertTrue(all(l["strategy"] == "subagent" for l in lanes))
+
+    def test_destructive_edit_on_fuzzy_anchor_stays_with_orchestrator(self):
+        [lane] = self.server.plan_lanes([
+            {"id": "x", "kind": "delete",
+             "anchor": {"page": "p.html", "src": {"matches": 0}}}], "p.html")
+        self.assertEqual(lane["strategy"], "main-agent")
+        self.assertTrue(lane["annotations"][0]["needs_confirmation"])
+
+    def test_insert_on_fuzzy_anchor_is_not_destructive(self):
+        # an unresolved insert needs judgment, but is not a blind destroy, so
+        # it does not by itself force the whole lane onto the orchestrator
+        [lane] = self.server.plan_lanes([
+            {"id": "x", "kind": "insert",
+             "anchor": {"page": "p.html", "src": {"matches": 0}}}], "p.html")
+        self.assertEqual(lane["strategy"], "subagent")
+        self.assertEqual(lane["complexity"], "needs-judgment")
+
+    def test_no_annotations(self):
+        plan = self.server.build_plan([], "x.html")
+        self.assertEqual(plan["parallel_lanes"], 0)
+        self.assertEqual(plan["lanes"], [])
+        self.assertIn("No unapplied", plan["summary"])
+
+    def test_shared_design_flagged_only_across_files(self):
+        anns = [
+            {"id": "a1", "kind": "custom", "note": "keep the palette consistent",
+             "anchor": {"page": "a.html", "src": {"matches": 1, "start": 0, "end": 4}}},
+            {"id": "a2", "kind": "insert", "note": "add a note",
+             "anchor": {"page": "b.html", "src": {"matches": 1, "start": 0, "end": 4}}},
+        ]
+        self.assertEqual(self.server.build_plan(anns, "a.html")["coordinate_first"],
+                         ["a1"])
+        # same signal, single file: nothing to coordinate across
+        one = [dict(anns[0]), dict(anns[1], anchor={"page": "a.html",
+               "src": {"matches": 1, "start": 9, "end": 12}})]
+        self.assertEqual(self.server.build_plan(one, "a.html")["coordinate_first"], [])
 
 
 class UrlStaleTest(unittest.TestCase):

@@ -195,6 +195,63 @@ never introduce colors, shadows, or styles the document doesn't already use.
 After applying a round, briefly note in chat what you changed, then resume
 waiting. Keep going until the `finished` event.
 
+## Parallelizing a round
+
+A round often carries several independent edits. Applying them one after
+another is correct but slow, and it crowds your main context with the full
+text of every file you touch. When a round spans more than one file, hand the
+independent parts to sub-agents that work at the same time.
+
+**The file is the unit of parallelism.** Two workers editing the same file
+would race on the same bytes and — because each edit shifts the source offsets
+after it — invalidate each other's anchors. Edits to *different* files never
+collide. So group the round's annotations by page (you already do this) and
+treat each page as one lane: a single worker applies that page's edits
+bottom-up, and different pages run concurrently.
+
+Ask the server for the partition instead of working it out by hand:
+
+```bash
+python3 "$SKILL_DIR/server.py" plan --state "$STATE" --since <round>
+```
+
+Pass the same `<round>` cursor you passed to `wait`. The JSON gives, per page,
+a `strategy` of `subagent` (safe to delegate) or `main-agent` (keep it
+yourself), a `complexity` hint, and a top-level `coordinate_first` — the
+annotation ids whose notes name a cross-page concern (a shared palette, a
+component that must match "on every page"). `subagent_pages` and
+`main_agent_pages` summarize the split; `summary` states it in one line.
+
+Then:
+
+1. **Settle shared design decisions first.** If `coordinate_first` is
+   non-empty, decide the shared thing once — the exact markup/classes for a
+   new component, the color, the wording — *before* fanning out, and pass that
+   decision to every sub-agent. Different files don't clash on bytes, but they
+   drift on design if each worker invents its own version.
+2. **Dispatch each `subagent` lane to a sub-agent** (your Task tool, or
+   whatever parallel-worker mechanism you have), all at once. Give each one the
+   absolute path to its file, that page's annotations, the shared decisions
+   from step 1, and this "Applying annotations" contract (locate every anchor
+   in the source, apply bottom-up, match the document's own styling). A
+   sub-agent applies its edits in its own context, so the raw file text never
+   lands in your transcript — that is where the token saving comes from.
+3. **Keep the `main-agent` lanes yourself.** A lane lands here when it holds a
+   destructive edit (`delete`/`replace`) on an anchor that isn't pinned to the
+   source (`matches: 0`, ambiguous `starts`, or a stale span). The rule from
+   above stands: never `delete`/`replace` on a fuzzy match — resolve it against
+   the source or ask the user. Don't hand that judgment to a sub-agent.
+4. **Wait for every lane to finish, then ack once.** The ack releases the
+   single held reload, so send it only after all lanes have saved — the user
+   must never see a half-applied round. Sub-agents apply edits but never ack;
+   you do, from the orchestrator, exactly as before (`wait … --ack <round>`).
+
+Rollback is unaffected: the server snapshotted every referenced file at submit
+time, so `revert --round N` restores the whole round no matter how many workers
+applied it. If a round touches only one file, or you have no sub-agent
+mechanism, apply it inline as described above — there is nothing to
+parallelize.
+
 ## Comment threads
 
 Threads live in `$STATE/threads.json` (server-owned; read it anytime for
