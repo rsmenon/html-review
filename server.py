@@ -13,7 +13,14 @@ Subcommands:
   url   --state DIR [--timeout S]
         Block until the server is up, then print its URL.
   wait  --state DIR --since N [--threads-since M] [--ack N] [--timeout S]
-        Block until the next event; print one JSON line. --ack marks rounds
+        [--events all|rounds|comments]
+        Block until the next event; print one JSON line. --events narrows
+        which classes of event this waiter answers to, so the agent can run
+        one waiter per channel: comment threads never touch a file and are
+        not sequenced against a round, but a single waiter is deaf to them
+        for the whole span between receiving a round and acking it. `rounds`
+        and `comments` both still report finished/server_gone/timeout, so
+        either loop can shut itself down. --ack marks rounds
         <= N as applied first (pass your round cursor after saving a round's
         edits), folding the acknowledgement into the wait relaunch so it
         costs no extra agent step. The ack also releases the browser's held
@@ -21,21 +28,38 @@ Subcommands:
         save. Events:
         {"event":"submitted","round":N,"annotations":[...]} — a batch of edits
           (rounds submitted since N are merged, oldest first);
-        {"event":"comments","seq":M,"threads":[...]} — comment threads with
-          new user messages (seq > M);
+        {"event":"comments","seq":M,"pending":[...],"live_threads":K} —
+          comment threads are waiting on a reply (seq > M); `pending` names
+          them as {id, n, page} stubs, not transcripts;
         {"event":"finished"}, {"event":"timeout"}, or {"event":"server_gone"}.
   reply --state DIR --thread ID --text TEXT
         Post an agent reply into a comment thread. The overlay picks it up
         within about a second; no file save or reload is involved.
+  ask   --state DIR --annotation ID [--round N] --text TEXT
+        Open a thread on an annotation the agent cannot apply without the
+        user's input, anchored to that annotation's own target so the card
+        lands beside the content in question. The thread is marked
+        owner="loop": its replies are instructions about an edit, so the
+        review loop answers them itself rather than delegating. Asking in
+        the page matters because that is where the user is looking; a
+        question asked only in the terminal can sit unseen indefinitely.
+        Ids restart each round: without --round the newest round holding
+        that id wins.
   revert --state DIR --round N
         Restore every file referenced by round N from the snapshots the
         server took at submission time (i.e. each file as it was before
         round N was applied). Later rounds' changes to those files are
         discarded too — the semantics are "this file, pre-round-N".
-  ack   --state DIR --round N
+  ack   --state DIR --round N [--defer ID ...] [--resolve ID ...]
         Standalone form of --ack, for acknowledging without waiting. The
         overlay's status line uses the applied marker to move items from
-        "in progress" to "completed".
+        "in progress" to "completed". --defer names annotations in that round
+        that were NOT applied (they are blocked on a question); they stay
+        visible in the panel as awaiting the user instead of being counted
+        completed, so acking the rest of the round never claims work that
+        did not happen. --resolve clears that state once the item is applied.
+        Both are tracked as "<round>:<id>" because ids restart each round; a
+        bare id is qualified with --round, or pass the full key.
 
 Annotation state passes through <DIR>/state.json and <DIR>/server.json.
 Comment threads live in <DIR>/threads.json, written only by the server
@@ -219,16 +243,26 @@ def cmd_serve(args):
                 # and releases the held reload (one reload per round)
                 st = read_json(state_path(state_dir), {})
                 applied = int(st.get("applied", 0))
+                # A deferred annotation was submitted but deliberately not
+                # applied — it is waiting on the user. Counting it either as
+                # in-progress or as completed would misreport the round, so
+                # it gets its own bucket and the overlay keeps its card.
+                deferred = [d for d in st.get("deferred", []) if d]
                 in_prog = done = 0
                 for r in st.get("rounds", []):
-                    n = len(r.get("annotations", []))
-                    if int(r.get("round", 0)) <= applied:
-                        done += n
-                    else:
-                        in_prog += n
+                    rnd = int(r.get("round", 0))
+                    acked = rnd <= applied
+                    for a in r.get("annotations", []):
+                        if "%d:%s" % (rnd, a.get("id")) in deferred:
+                            continue
+                        if acked:
+                            done += 1
+                        else:
+                            in_prog += 1
                 return self._send(200, json.dumps(
                     {"mtime": m, "rev": th.get("rev", 0), "applied": applied,
-                     "in_progress": in_prog, "completed": done}),
+                     "in_progress": in_prog, "completed": done,
+                     "deferred": deferred}),
                     "application/json")
             if path == PREFIX + "source":
                 # raw page source, so the overlay can stamp anchors with
@@ -325,6 +359,18 @@ def cmd_serve(args):
                     st = read_json(state_path(state_dir), {"round": 0, "rounds": []})
                     st["applied"] = max(int(st.get("applied", 0)),
                                         int(payload.get("round") or 0))
+                    deferred = [d for d in st.get("deferred", []) if d]
+                    # Ids repeat across rounds, so deferrals are keyed
+                    # "<round>:<id>"; a bare id is qualified with the round
+                    # being acked, which is the round it came from.
+                    rnd = int(payload.get("round") or 0)
+                    def key(aid):
+                        return aid if ":" in str(aid) else "%d:%s" % (rnd, aid)
+                    for aid in payload.get("defer") or []:
+                        if key(aid) not in deferred:
+                            deferred.append(key(aid))
+                    resolved = {key(a) for a in payload.get("resolve") or []}
+                    st["deferred"] = [d for d in deferred if d not in resolved]
                     write_json(state_path(state_dir), st)
                 return self._send(200, json.dumps({"ok": True}), "application/json")
             if path == PREFIX + "finish":
@@ -335,6 +381,52 @@ def cmd_serve(args):
                 self._send(200, json.dumps({"ok": True}), "application/json")
                 threading.Timer(1.0, lambda: os._exit(0)).start()
                 return
+            if path == PREFIX + "ask":
+                # Agent-opened thread, anchored to an annotation it can't
+                # apply unimpeded. First message is the agent's, so seq does
+                # not move — there is nothing for the agent to answer yet.
+                try:
+                    payload = json.loads(raw or b"{}")
+                except json.JSONDecodeError:
+                    return self._send(400, json.dumps({"ok": False}), "application/json")
+                aid = payload.get("annotation")
+                text = (payload.get("text") or "").strip()
+                if not text:
+                    return self._send(400, json.dumps({"ok": False}), "application/json")
+                st = read_json(state_path(state_dir), {})
+                # Annotation ids restart each round, so a bare id is only
+                # unique within one; search newest round first and record the
+                # round-qualified key the deferral machinery uses.
+                want = int(payload.get("round") or 0)
+                ann = key = None
+                for r in sorted(st.get("rounds", []),
+                                key=lambda r: int(r.get("round", 0)), reverse=True):
+                    rnd = int(r.get("round", 0))
+                    if want and rnd != want:
+                        continue
+                    for a in r.get("annotations", []):
+                        if a.get("id") == aid:
+                            ann, key = a, "%d:%s" % (rnd, aid)
+                            break
+                    if ann:
+                        break
+                if ann is None:
+                    return self._send(404, json.dumps(
+                        {"ok": False, "error": "no such annotation"}),
+                        "application/json")
+                with LOCK:
+                    th = read_json(threads_path(state_dir), dict(EMPTY_THREADS))
+                    th["counter"] = int(th.get("counter", 0)) + 1
+                    t = {"id": "t%d" % th["counter"], "n": th["counter"],
+                         "anchor": ann.get("anchor"), "owner": "loop",
+                         "annotation": key,
+                         "messages": [{"who": "agent", "text": text,
+                                       "at": time.strftime("%Y-%m-%dT%H:%M:%S")}]}
+                    th["threads"].append(t)
+                    th["rev"] = int(th.get("rev", 0)) + 1
+                    write_json(threads_path(state_dir), th)
+                return self._send(200, json.dumps({"ok": True, "id": t["id"]}),
+                                  "application/json")
             if path in (PREFIX + "thread", PREFIX + "thread/dismiss", PREFIX + "reply"):
                 try:
                     payload = json.loads(raw or b"{}")
@@ -429,16 +521,20 @@ def cmd_url(args):
 
 def cmd_wait(args):
     state_dir = os.path.abspath(args.state)
-    if args.ack:
+    if args.ack or args.defer or args.resolve:
         # Ack folded into the wait relaunch so it costs no extra agent step;
         # stdout stays reserved for the single event JSON line. If the server
         # is gone, the loop below reports server_gone.
         try:
-            http_post(state_dir, "ack", {"round": args.ack})
+            http_post(state_dir, "ack", {"round": args.ack,
+                                         "defer": args.defer,
+                                         "resolve": args.resolve})
         except (urllib.error.URLError, urllib.error.HTTPError, OSError,
                 SystemExit):  # http_post exits if server.json is missing
             pass
     sp = state_path(state_dir)
+    want_rounds = args.events in ("all", "rounds")
+    want_comments = args.events in ("all", "comments")
     deadline = time.time() + args.timeout
     while True:
         st = read_json(sp)
@@ -446,7 +542,7 @@ def cmd_wait(args):
             # unread rounds first: a submit followed quickly by finish must
             # still be delivered before the finished event
             rounds = [r for r in st.get("rounds", [])
-                      if int(r.get("round", 0)) > args.since]
+                      if int(r.get("round", 0)) > args.since] if want_rounds else []
             if rounds:
                 anns = [a for r in rounds for a in r.get("annotations", [])]
                 print(json.dumps({"event": "submitted",
@@ -460,10 +556,15 @@ def cmd_wait(args):
             if st.get("status") == "finished":
                 print(json.dumps({"event": "finished"}))
                 return
-        th = read_json(threads_path(state_dir))
+        th = read_json(threads_path(state_dir)) if want_comments else None
         if th and int(th.get("seq", 0)) > args.threads_since:
+            # Stubs, not transcripts. Threads are answered in a sub-agent that
+            # reads threads.json itself; emitting every message here would put
+            # the whole discussion history into the review loop's context on
+            # each new comment, which is exactly what delegating avoids.
             print(json.dumps({"event": "comments", "seq": th["seq"],
-                              "threads": th.get("threads", [])}))
+                              "pending": pending_threads(th),
+                              "live_threads": len(th.get("threads", []))}))
             return
         pid = (read_json(server_path(state_dir)) or {}).get("pid")
         if pid and not process_alive(pid):
@@ -473,6 +574,25 @@ def cmd_wait(args):
             print(json.dumps({"event": "timeout"}))
             return
         time.sleep(0.5)
+
+
+def pending_threads(th):
+    """Threads whose last message is from the user, i.e. awaiting a reply."""
+    out = []
+    for t in th.get("threads", []):
+        msgs = t.get("messages") or []
+        if not msgs or msgs[-1].get("who") != "user":
+            continue
+        stub = {"id": t.get("id"), "n": t.get("n"),
+                "page": (t.get("anchor") or {}).get("page")}
+        # owner="loop" threads are the agent's own question about an edit it
+        # could not apply; the answer is an instruction, so the review loop
+        # handles it instead of a read-only sub-agent.
+        if t.get("owner"):
+            stub["owner"] = t["owner"]
+            stub["annotation"] = t.get("annotation")
+        out.append(stub)
+    return out
 
 
 def http_post(state_dir, path, payload):
@@ -497,9 +617,22 @@ def cmd_reply(args):
         sys.exit(f"reply failed: {e}")
 
 
+def cmd_ask(args):
+    try:
+        print(http_post(os.path.abspath(args.state), "ask",
+                        {"annotation": args.annotation, "round": args.round,
+                         "text": args.text}))
+    except urllib.error.HTTPError as e:
+        sys.exit(f"ask failed: HTTP {e.code} (unknown annotation id?)")
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"ask failed: {e}")
+
+
 def cmd_ack(args):
     try:
-        print(http_post(os.path.abspath(args.state), "ack", {"round": args.round}))
+        print(http_post(os.path.abspath(args.state), "ack",
+                        {"round": args.round, "defer": args.defer,
+                         "resolve": args.resolve}))
     except (urllib.error.URLError, OSError) as e:
         sys.exit(f"ack failed: {e}")
 
@@ -554,6 +687,10 @@ def main():
     w.add_argument("--threads-since", type=int, default=0)
     w.add_argument("--ack", type=int, default=0)
     w.add_argument("--timeout", type=int, default=1800)
+    w.add_argument("--events", choices=("all", "rounds", "comments"),
+                   default="all")
+    w.add_argument("--defer", action="append", default=[])
+    w.add_argument("--resolve", action="append", default=[])
     w.set_defaults(func=cmd_wait)
 
     r = sub.add_parser("reply")
@@ -562,9 +699,18 @@ def main():
     r.add_argument("--text", required=True)
     r.set_defaults(func=cmd_reply)
 
+    k = sub.add_parser("ask")
+    k.add_argument("--state", required=True)
+    k.add_argument("--annotation", required=True)
+    k.add_argument("--round", type=int, default=0)
+    k.add_argument("--text", required=True)
+    k.set_defaults(func=cmd_ask)
+
     a = sub.add_parser("ack")
     a.add_argument("--state", required=True)
     a.add_argument("--round", type=int, required=True)
+    a.add_argument("--defer", action="append", default=[])
+    a.add_argument("--resolve", action="append", default=[])
     a.set_defaults(func=cmd_ack)
 
     v = sub.add_parser("revert")

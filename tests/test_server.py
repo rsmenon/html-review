@@ -295,7 +295,145 @@ class ServerTest(unittest.TestCase):
         d = json.loads(out.stdout)
         self.assertEqual(d["event"], "comments")
         self.assertEqual(d["seq"], 1)
-        self.assertEqual(d["threads"][0]["messages"][0]["text"], "question")
+        self.assertEqual(d["live_threads"], 1)
+        self.assertEqual(d["pending"], [{"id": "t1", "n": 1,
+                                         "page": "index.html"}])
+        # transcripts stay in threads.json — the sub-agent reads them there
+        self.assertNotIn("threads", d)
+        self.assertNotIn("question", out.stdout)
+
+    def test_comments_channel_ignores_a_pending_round(self):
+        # the gap this closes: a waiter that also answers to rounds is deaf to
+        # comments for the whole span between receiving a round and acking it
+        self.rv.submit([{"id": "a1"}])
+        self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "beta"}, "text": "q"})
+        d = json.loads(self.rv.cli("wait", "--since", "0", "--threads-since",
+                                   "0", "--events", "comments",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "comments")
+        self.assertEqual([p["id"] for p in d["pending"]], ["t1"])
+
+    def test_rounds_channel_ignores_a_pending_comment(self):
+        self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "beta"}, "text": "q"})
+        self.rv.submit([{"id": "a1"}])
+        d = json.loads(self.rv.cli("wait", "--since", "0", "--threads-since",
+                                   "0", "--events", "rounds",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "submitted")
+        self.assertEqual(d["round"], 1)
+
+    def test_rounds_channel_times_out_on_comments_alone(self):
+        self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "beta"}, "text": "q"})
+        d = json.loads(self.rv.cli("wait", "--since", "0", "--threads-since",
+                                   "0", "--events", "rounds",
+                                   "--timeout", "1").stdout)
+        self.assertEqual(d["event"], "timeout")
+
+    def test_comments_channel_still_reports_finished(self):
+        # so the comments loop can shut itself down instead of hanging until
+        # the server exits and it sees server_gone
+        self.rv.post("/__review__/finish", {})
+        d = json.loads(self.rv.cli("wait", "--since", "0", "--events",
+                                   "comments", "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "finished")
+
+    # ---------- ask / defer ----------
+
+    def test_ask_opens_loop_owned_thread_on_the_annotation_anchor(self):
+        self.rv.submit([{"id": "a1", "kind": "insert", "note": "FY23",
+                         "anchor": {"page": "index.html", "type": "element",
+                                    "tag": "th", "snippet": "<th>Q2</th>"}}])
+        out = self.rv.cli("ask", "--annotation", "a1",
+                          "--text=1) qualify both headers 2) group header")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        t = self.rv.threads_json()["threads"][0]
+        self.assertEqual(t["owner"], "loop")
+        self.assertEqual(t["annotation"], "1:a1")
+        self.assertEqual(t["anchor"]["snippet"], "<th>Q2</th>")
+        self.assertEqual([m["who"] for m in t["messages"]], ["agent"])
+        # an agent-authored message must not look like something to answer
+        self.assertEqual(self.rv.threads_json()["seq"], 0)
+
+    def test_ask_rejects_unknown_annotation(self):
+        out = self.rv.cli("ask", "--annotation", "nope", "--text=hello")
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_loop_owned_thread_is_flagged_in_pending(self):
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.cli("ask", "--annotation", "a1", "--text=which reading?")
+        self.rv.post("/__review__/thread", {"id": "t1", "text": "option 2"})
+        d = json.loads(self.rv.cli("wait", "--events", "comments",
+                                   "--threads-since", "0",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["pending"][0]["owner"], "loop")
+        self.assertEqual(d["pending"][0]["annotation"], "1:a1")
+
+    def test_deferred_item_is_neither_completed_nor_in_progress(self):
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}},
+                        {"id": "a2", "anchor": {"page": "index.html"}}])
+        self.rv.cli("ack", "--round", "1", "--defer", "a2")
+        d = json.loads(self.rv.get("/__review__/mtime")[1])
+        self.assertEqual(d["completed"], 1)
+        self.assertEqual(d["in_progress"], 0)
+        self.assertEqual(d["deferred"], ["1:a2"])
+        # resolving it once applied puts it back in the completed count
+        self.rv.cli("ack", "--round", "1", "--resolve", "a2")
+        d = json.loads(self.rv.get("/__review__/mtime")[1])
+        self.assertEqual(d["completed"], 2)
+        self.assertEqual(d["deferred"], [])
+
+    def test_defer_does_not_collide_across_rounds(self):
+        # the overlay numbers annotations per round, so "a1" exists in every
+        # round; an unqualified deferral would blank the wrong card
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.cli("ack", "--round", "1", "--defer", "a1")
+        d = json.loads(self.rv.get("/__review__/mtime")[1])
+        self.assertEqual(d["deferred"], ["1:a1"])
+        self.assertEqual(d["completed"], 0)   # round 1's only item is deferred
+        self.assertEqual(d["in_progress"], 1)  # round 2's a1 is untouched
+        # and the second round's item can be deferred independently
+        self.rv.cli("ack", "--round", "2", "--defer", "a1")
+        d = json.loads(self.rv.get("/__review__/mtime")[1])
+        self.assertEqual(sorted(d["deferred"]), ["1:a1", "2:a1"])
+
+    def test_ask_targets_the_newest_round_or_the_named_one(self):
+        self.rv.submit([{"id": "a1", "kind": "insert",
+                         "anchor": {"page": "index.html", "snippet": "<old>"}}])
+        self.rv.submit([{"id": "a1", "kind": "delete",
+                         "anchor": {"page": "index.html", "snippet": "<new>"}}])
+        self.rv.cli("ask", "--annotation", "a1", "--text=which?")
+        t = self.rv.threads_json()["threads"][-1]
+        self.assertEqual(t["annotation"], "2:a1")
+        self.assertEqual(t["anchor"]["snippet"], "<new>")
+        self.rv.cli("ask", "--annotation", "a1", "--round", "1", "--text=which?")
+        t = self.rv.threads_json()["threads"][-1]
+        self.assertEqual(t["annotation"], "1:a1")
+        self.assertEqual(t["anchor"]["snippet"], "<old>")
+
+    def test_wait_carries_defer_with_the_ack(self):
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.cli("wait", "--events", "rounds", "--since", "1", "--ack", "1",
+                    "--defer", "a1", "--timeout", "1")
+        self.assertEqual(self.rv.state_json()["deferred"], ["1:a1"])
+        self.assertEqual(self.rv.state_json()["applied"], 1)
+
+    def test_pending_excludes_answered_threads(self):
+        answered = json.loads(self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "beta"},
+            "text": "q1"})[1])["id"]
+        waiting = json.loads(self.rv.post("/__review__/thread", {
+            "anchor": {"page": "sub/deep.html", "quote": "gamma"},
+            "text": "q2"})[1])["id"]
+        self.rv.cli("reply", "--thread", answered, "--text=answered")
+        d = json.loads(self.rv.cli("wait", "--since", "0", "--threads-since",
+                                   "0", "--timeout", "3").stdout)
+        self.assertEqual(d["live_threads"], 2)
+        self.assertEqual([p["id"] for p in d["pending"]], [waiting])
+        self.assertEqual(d["pending"][0]["page"], "sub/deep.html")
 
     # ---------- finish ----------
 

@@ -7,7 +7,7 @@ The agent serves the page through a small local server that injects an
 annotation overlay. You mark up the rendered page; the agent edits the file;
 the page reloads with the changes. Repeat until you click **Finish**.
 
-<img width="1452" height="724" alt="image" src="https://github.com/user-attachments/assets/f09d5853-970f-4393-8e59-69770453e31b" />
+<img width="1452" height="724" alt="image" src="assets/html-review-screenshot.png" />
 
 
 ## Usage

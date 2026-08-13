@@ -40,6 +40,12 @@
   var tool = null;       // one of TOOLS when annotating
   var anns = [];         // pending edits: {id, n, kind, anchor, note, _t}
   var inflight = [];     // submitted rounds not yet applied: {round, items}
+  // Annotations the agent acked but deliberately left unapplied, keyed
+  // "<round>:<id>" — ids restart each round, so a bare id is ambiguous.
+  var deferred = [];
+  function isDeferred(round, it) {
+    return deferred.indexOf(round + ":" + it.id) !== -1;
+  }
   var progress = { in_progress: 0, completed: 0 };  // server-side round counts
   var threads = [];      // comment threads, fetched from the server
   var lastRev = -1;      // threads.json revision last rendered
@@ -824,10 +830,12 @@
   // are "not submitted", acked rounds are "completed".
   function renderStatus() {
     if (!statusEl) return;
-    var total = progress.in_progress + progress.completed + anns.length;
+    var total = progress.in_progress + progress.completed + anns.length +
+      deferred.length;
     statusEl.style.display = total ? "" : "none";
     statusEl.textContent = progress.in_progress + " in progress · " +
-      anns.length + " not submitted · " + progress.completed + " completed";
+      anns.length + " not submitted · " + progress.completed + " completed" +
+      (deferred.length ? " · " + deferred.length + " awaiting you" : "");
   }
   function renderList() {
     updateSubmit();
@@ -884,7 +892,14 @@
     if (!total) return;
     var open = false;
     try { open = sessionStorage.getItem(IF_OPEN_KEY) === "1"; } catch (e) {}
-    inflightHead.textContent = (open ? "▾" : "▸") + " In progress (" + total + ") — applying…";
+    var waiting = 0;
+    inflight.forEach(function (g) {
+      g.items.forEach(function (it) {
+        if (isDeferred(g.round, it)) waiting++;
+      });
+    });
+    inflightHead.textContent = (open ? "▾" : "▸") + " In progress (" + total + ") — " +
+      (waiting === total ? "waiting on your reply" : "applying…");
     inflightList.style.display = open ? "" : "none";
     if (!open) return;
     inflightList.innerHTML = "";
@@ -895,7 +910,8 @@
         var q = a.quote || a.snippet || a.selector || "";
         item.appendChild(el("span", { class: "hr-num" }, String(it.n)));
         var meta = el("div", { class: "hr-meta" });
-        meta.appendChild(el("div", { class: "hr-kind" }, it.kind));
+        meta.appendChild(el("div", { class: "hr-kind" },
+          it.kind + (isDeferred(g.round, it) ? " · awaiting your reply" : "")));
         meta.appendChild(el("div", { class: "hr-q" },
           escapeHtml(q.replace(/\s+/g, " ").slice(0, 80))));
         if (it.note) meta.appendChild(el("div", { class: "hr-note" }, escapeHtml(it.note)));
@@ -1102,12 +1118,25 @@
         if (d.rev !== undefined && d.rev !== lastRev) fetchThreads();
         progress.in_progress = d.in_progress || 0;
         progress.completed = d.completed || 0;
-        var kept = inflight.filter(function (g) { return g.round > applied; });
-        if (kept.length !== inflight.length) {
+        deferred = d.deferred || [];
+        // An acked round drops out of the panel, except for items the agent
+        // deferred: those were not applied and are waiting on the user, so
+        // their cards stay until the agent resolves them.
+        var before = 0, after = 0;
+        inflight.forEach(function (g) { before += g.items.length; });
+        var kept = [];
+        inflight.forEach(function (g) {
+          if (g.round > applied) { kept.push(g); after += g.items.length; return; }
+          var items = g.items.filter(function (it) {
+            return isDeferred(g.round, it);
+          });
+          if (items.length) { kept.push({ round: g.round, items: items }); after += items.length; }
+        });
+        if (kept.length !== inflight.length || before !== after) {
           inflight = kept;
           persistInflight();
-          renderInflight();
         }
+        renderInflight();
         renderStatus();
       }).catch(function () {});
   }, 1000);
