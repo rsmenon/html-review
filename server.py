@@ -12,8 +12,15 @@ Subcommands:
         Run the server (call this in the background from the skill).
   url   --state DIR [--timeout S]
         Block until the server is up, then print its URL.
+  ready --state DIR [--timeout S]
+        Block until the overlay in the browser reports in, then print
+        {"ready":true,...}. Exits non-zero if it never does, saying whether
+        the page was opened at all: a page served with no beacon behind it
+        loaded without the overlay (a Content-Security-Policy on the document
+        is the usual cause), which otherwise looks exactly like a review the
+        user is being slow to start.
   wait  --state DIR --since N [--threads-since M] [--asks-since A] [--ack N]
-        [--timeout S] [--events all|rounds|comments]
+        [--timeout S] [--events all|rounds|comments] [--finish-seen]
         Block until the next event; print one JSON line. --events narrows
         which classes of event this waiter answers to, so the two readers can
         each run their own: the review loop takes `rounds` (edits, plus
@@ -31,18 +38,32 @@ Subcommands:
         on every save. Events:
         {"event":"submitted","round":N,"annotations":[...]} — a batch of edits
           (rounds submitted since N are merged, oldest first);
-        {"event":"asks","ask_seq":A,"pending":[...]} — a loop-owned thread has
-          a user message (ask_seq > A): either an answer to an `ask` card or a
-          thread the watcher escalated. `rounds` only;
+        {"event":"asks","ask_seq":A,"pending":[...][,"withdrawn":[...]]} — a
+          loop-owned thread changed (ask_seq > A): a user message on an `ask`
+          card or an escalated thread, in `pending`; or, in `withdrawn`, an
+          ask card the user closed without answering. A withdrawal already
+          recorded the blocked annotation as skipped, so `pending` can be
+          empty — the entry names the annotation so the agent can say what
+          went unanswered, or record a different outcome, which drops it from
+          the list. `rounds` only;
         {"event":"comments","seq":M,"pending":[...],"live_threads":K} —
           comment threads are waiting on a reply (seq > M); `pending` names
           them as {id, n, page} stubs, not transcripts. Loop-owned threads are
           never listed here, and the event is withheld until at least one
           thread this channel owns is pending. `comments` only;
-        {"event":"finished","unanswered":[...]} — the user ended the review;
-          `unanswered` lists any thread still awaiting a reply, as the same
-          stubs, because the server exits moments later and those threads can
-          no longer be answered. Both channels report it, with the same list;
+        {"event":"finishing","outstanding":{...}} — the user pressed Finish.
+          No new edits or threads can start, but what is already submitted
+          still lands and open threads can still be answered. `outstanding`
+          names what is left: unapplied annotations, deferred items, pending
+          threads. Delivered once; pass --finish-seen on later waits so a loop
+          blocked on an answer is not spun. `rounds` only;
+        {"event":"finish_ready"} — nothing is outstanding; call `finalize`.
+          `rounds` only;
+        {"event":"finished","unanswered":[...][,"abandoned":{...}]} — the
+          review is over. `unanswered` lists any thread still awaiting a
+          reply, as the same stubs; `abandoned` is present only when the user
+          used End now, and names the work they chose to drop. Both channels
+          report it, with the same lists;
         {"event":"timeout"} or {"event":"server_gone"}.
   reply --state DIR --thread ID --text TEXT
         Post an agent reply into a comment thread. The overlay picks it up
@@ -73,21 +94,36 @@ Subcommands:
         round N was applied). Later rounds' changes to those files are
         discarded too — the semantics are "this file, pre-round-N".
   ack   --state DIR --round N [--defer ID ...] [--resolve ID ...]
+        [--result ID=STATUS[:MESSAGE] ...]
         Standalone form of --ack, for acknowledging without waiting. The
         overlay's status line uses the applied marker to move items from
-        "in progress" to "completed". --defer names annotations in that round
-        that were NOT applied (they are blocked on a question); they stay
-        visible in the panel as awaiting the user instead of being counted
-        completed, so acking the rest of the round never claims work that
-        did not happen. --resolve clears that state once the item is applied.
-        Both are tracked as "<round>:<id>" because ids restart each round; a
-        bare id is qualified with --round, or pass the full key.
+        "in progress" to "completed". --result records what actually happened
+        to one annotation — applied, deferred, failed, skipped, or reverted,
+        with an optional message shown to the user beside the item. Without
+        one, acking a round still means "applied", which is what it always
+        meant; the point of naming a result is that an edit which failed or
+        was skipped otherwise reads as done. An id that was never submitted
+        is rejected rather than recorded. --defer names annotations in that
+        round that were NOT applied (they are blocked on a question); they
+        stay visible in the panel as awaiting the user instead of being
+        counted completed, so acking the rest of the round never claims work
+        that did not happen. --resolve clears that state once the item is
+        applied. Both are the older spelling of two result states and can be
+        mixed with --result freely. All are tracked as "<round>:<id>" because
+        ids restart each round; a bare id is qualified with --round, or pass
+        the full key.
+  finalize --state DIR
+        End the review and shut the server down. Call it on `finish_ready`,
+        and again after your closing summary if the user ended early with
+        End now. Nothing else exits the server: `finish` only opens the
+        finishing phase, so a round still being applied is never cut off.
 
 Annotation state passes through <DIR>/state.json and <DIR>/server.json.
 Comment threads live in <DIR>/threads.json, written only by the server
 process (the browser and the reply subcommand both go through HTTP), so
 there is a single writer. Threads persist across reloads and server
-restarts until the user dismisses them; they are never part of the file.
+restarts until the user resolves them (kept, reopenable, no longer awaiting
+a reply) or deletes them; they are never part of the file.
 The round counter in state.json also persists across restarts, keeping the
 agent's `wait --since` cursor valid after a relaunch into the same DIR.
 
@@ -119,6 +155,25 @@ PREFIX = "/__review__/"
 # ThreadingHTTPServer handler threads; without it an ack racing a submit can
 # clobber the freshly appended round.
 LOCK = threading.Lock()
+EXIT_LOCK = threading.Lock()
+
+# Every submitted annotation ends in one of these, recorded per item so the
+# review can report what actually happened to each rather than inferring it
+# from a round-level ack. `deferred` is the only non-terminal one: it means
+# the item is waiting on the user, and it keeps the review out of
+# `finish_ready`.
+RESULT_STATES = ("applied", "deferred", "failed", "skipped", "reverted")
+
+# Recorded as the result message when the user closes an `ask` card without
+# answering it. Also the marker `withdrawn_asks` matches on, so the item drops
+# off that list as soon as the agent records a real outcome for it.
+WITHDRAWN_MSG = "question withdrawn without an answer"
+
+# How long the server lingers after reaching `finished`. The old behaviour was
+# a 1s timer, which raced every reader: an agent mid-round, or a watcher about
+# to post a reply, simply lost. Now the loop calls `finalize` when it is done
+# and this is only the backstop for a loop that died.
+FINISHED_GRACE = 120
 
 
 def state_path(d):
@@ -155,6 +210,139 @@ def write_json(path, obj):
     with open(tmp, "w") as f:
         json.dump(obj, f)
     os.replace(tmp, path)
+
+
+def attr_escape(s):
+    return (str(s).replace("&", "&amp;").replace('"', "&quot;")
+            .replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def annotation_keys(st):
+    """Every submitted annotation, as the "<round>:<id>" key results use."""
+    out = set()
+    for r in st.get("rounds", []):
+        rnd = int(r.get("round", 0))
+        for a in r.get("annotations", []):
+            out.add("%d:%s" % (rnd, a.get("id")))
+    return out
+
+
+def outstanding(st, th):
+    """Work that would be lost if the review ended right now.
+
+    Three kinds: annotations submitted but not yet acked or given a terminal
+    result, items the agent deferred (waiting on the user), and threads whose
+    last message is the user's. `finish` waits for all three to empty; `End
+    now` records them as abandoned.
+    """
+    applied = int(st.get("applied", 0))
+    results = st.get("results") or {}
+    unapplied, deferred = [], []
+    for r in st.get("rounds", []):
+        rnd = int(r.get("round", 0))
+        for a in r.get("annotations", []):
+            res = (results.get("%d:%s" % (rnd, a.get("id"))) or {}).get("status")
+            item = {"round": rnd, "id": a.get("id"), "kind": a.get("kind"),
+                    "page": (a.get("anchor") or {}).get("page")}
+            if res == "deferred":
+                deferred.append(item)
+            elif res is None and rnd > applied:
+                # No explicit result and the round was never acked. An acked
+                # round with no per-item result still means applied, which is
+                # what every pre-results caller meant by acking.
+                unapplied.append(item)
+    threads = pending_threads(th) if th else []
+    return {"unapplied": unapplied, "deferred": deferred, "threads": threads,
+            "total": len(unapplied) + len(deferred) + len(threads)}
+
+
+def withdraw_deferral(st, key):
+    """Close out an annotation whose `ask` card the user shut without answering.
+
+    A deferred item is waiting on an answer that is now never coming, and a
+    deferral is counted as outstanding forever, so leaving it would park the
+    review in `finishing` with no way to reach `finish_ready`. Recording it as
+    skipped both unblocks the end of the review and gives the user an honest
+    line beside the item instead of a card that quietly waits on nothing.
+    """
+    results = dict(st.get("results") or {})
+    if (results.get(key) or {}).get("status") != "deferred":
+        return False
+    results[key] = {"status": "skipped", "message": WITHDRAWN_MSG,
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    st["results"] = results
+    st["deferred"] = [k for k, v in results.items()
+                      if v.get("status") == "deferred"]
+    return True
+
+
+def withdrawn_asks(st, th):
+    """Ask cards closed without an answer, for the `asks` event to carry.
+
+    The agent is woken for these (the thread is gone or resolved, so `pending`
+    would be empty and the wake would look spurious). An entry drops off as
+    soon as the agent records any other result for the item, so re-reporting
+    stops on its own.
+    """
+    by_key = {}
+    for t in th.get("threads", []):
+        if t.get("owner") == "loop" and t.get("annotation"):
+            by_key[t["annotation"]] = t
+    out = []
+    for key, rec in (st.get("results") or {}).items():
+        if rec.get("status") != "skipped" or rec.get("message") != WITHDRAWN_MSG:
+            continue
+        t = by_key.get(key) or {}
+        # `id`/`n` are absent when the card was deleted rather than resolved —
+        # there is nothing left to point at, only the annotation it blocked.
+        out.append({"annotation": key, "id": t.get("id"), "n": t.get("n")})
+    return out
+
+
+def apply_ack(st, payload):
+    """Fold one ack (round marker + per-item results) into state.
+
+    `--defer`/`--resolve` are the older spelling of two of the result states
+    and are kept: they write the same records, so both forms can be mixed.
+    Returns the list of unknown annotation ids, which the caller rejects.
+    """
+    rnd = int(payload.get("round") or 0)
+    st["applied"] = max(int(st.get("applied", 0)), rnd)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    known = annotation_keys(st)
+
+    def key(aid):
+        # Ids restart each round, so a bare id is qualified with the round
+        # being acked, which is the round it came from.
+        return aid if ":" in str(aid) else "%d:%s" % (rnd, aid)
+
+    results = dict(st.get("results") or {})
+    unknown = []
+    for item in payload.get("results") or []:
+        status = (item or {}).get("status")
+        if status not in RESULT_STATES:
+            unknown.append("%s=%s" % ((item or {}).get("id"), status))
+            continue
+        k = key((item or {}).get("id"))
+        if k not in known:
+            unknown.append(k)
+            continue
+        rec = {"status": status, "at": now}
+        if item.get("message"):
+            rec["message"] = str(item["message"])[:400]
+        results[k] = rec
+    if unknown:
+        return unknown
+    for aid in payload.get("defer") or []:
+        results[key(aid)] = {"status": "deferred", "at": now}
+    for aid in payload.get("resolve") or []:
+        results[key(aid)] = {"status": "applied", "at": now}
+    st["results"] = results
+    # Kept as its own key: the overlay polls it to hold the cards of items
+    # that were submitted but deliberately not applied.
+    st["deferred"] = [k for k, v in results.items()
+                      if v.get("status") == "deferred"]
+    return []
 
 
 def process_alive(pid):
@@ -202,16 +390,61 @@ def cmd_serve(args):
     target_dir = os.path.dirname(target)
     target_name = os.path.basename(target)
     last_activity = {"t": time.time()}
+    # Launch health, in memory because it describes this process: how many
+    # overlay-injected pages we served, and how many of them called home. A
+    # page served with no beacon behind it means the overlay never ran (CSP,
+    # usually) — the one failure the agent otherwise cannot see, since `url`
+    # succeeds and the tab looks fine.
+    live = {"served": 0, "ready": 0, "pages": {}}
+    exit_timer = {"t": None, "at": None}
+
+    def close_loop_thread(state_dir, th, t):
+        """A loop-owned thread the user closed (resolved or deleted).
+
+        Two things have to happen or the review dead-ends: the agent has to be
+        woken, since nothing else on this path moves a cursor it watches, and
+        any annotation the thread was blocking has to stop counting as
+        outstanding. Callers hold LOCK and write `th` themselves.
+        """
+        if t.get("owner") != "loop":
+            return
+        th["ask_seq"] = int(th.get("ask_seq", 0)) + 1
+        key = t.get("annotation")
+        if not key:
+            return
+        st = read_json(state_path(state_dir), {})
+        if withdraw_deferral(st, key):
+            write_json(state_path(state_dir), st)
+
+    def schedule_exit(delay):
+        # Earliest wins: `finalize` must be able to shorten the grace the
+        # browser's End now started, but a late caller must never extend it.
+        due = time.time() + delay
+        with EXIT_LOCK:
+            if exit_timer["at"] is not None and exit_timer["at"] <= due:
+                return
+            if exit_timer["t"]:
+                exit_timer["t"].cancel()
+            exit_timer["at"] = due
+            exit_timer["t"] = threading.Timer(delay, lambda: os._exit(0))
+            exit_timer["t"].daemon = True
+            exit_timer["t"].start()
 
     def overlay_asset(name):
         # read per request so a running review always serves the current overlay
         return open(os.path.join(HERE, name)).read()
 
     def inject(html, page):
-        tag = ("<script>window.__hrPage=%s;window.__hrTarget=%s;</script>"
-               '<link rel="stylesheet" href="/__review__/overlay.css">'
-               '<script src="/__review__/overlay.js" defer></script>'
-               % (json.dumps(page), json.dumps(target_name)))
+        # Page identity rides as data-* attributes on the overlay's own script
+        # tag rather than an inline <script>. A document with a strict CSP
+        # (no 'unsafe-inline') drops an inline block silently, and the overlay
+        # would then load with no idea which page it is on; attributes survive
+        # any policy that admits the external script at all. If the policy
+        # blocks that too, the ready beacon is what catches it.
+        tag = ('<link rel="stylesheet" href="/__review__/overlay.css">'
+               '<script src="/__review__/overlay.js" defer'
+               ' data-hr-page="%s" data-hr-target="%s"></script>'
+               % (attr_escape(page), attr_escape(target_name)))
         i = html.lower().rfind("</body>")
         return html + tag if i == -1 else html[:i] + tag + html[i:]
 
@@ -259,6 +492,14 @@ def cmd_serve(args):
             if path == PREFIX + "overlay.css":
                 return self._send(200, overlay_asset("overlay.css"),
                                   "text/css; charset=utf-8")
+            if path == PREFIX + "status":
+                # Launch health for the `ready` subcommand. No token: it
+                # carries counts, nothing about the document.
+                st = read_json(state_path(state_dir), {})
+                return self._send(200, json.dumps(
+                    {"status": st.get("status", "active"),
+                     "served": live["served"], "ready": live["ready"],
+                     "pages": live["pages"]}), "application/json")
             if path == PREFIX + "mtime":
                 page = (parse_qs(u.query).get("page") or [target_name])[0]
                 try:
@@ -290,7 +531,13 @@ def cmd_serve(args):
                 return self._send(200, json.dumps(
                     {"mtime": m, "rev": th.get("rev", 0), "applied": applied,
                      "in_progress": in_prog, "completed": done,
-                     "deferred": deferred}),
+                     "deferred": deferred,
+                     # lifecycle + per-item results drive the overlay's
+                     # finishing panel and its failed/skipped labels
+                     "status": st.get("status", "active"),
+                     "results": st.get("results") or {},
+                     "outstanding": outstanding(st, th),
+                     "abandoned": st.get("abandoned")}),
                     "application/json")
             if path == PREFIX + "source":
                 # raw page source, so the overlay can stamp anchors with
@@ -323,6 +570,7 @@ def cmd_serve(args):
                 if cand.endswith((".html", ".htm")):
                     rel = os.path.relpath(cand, target_dir).replace(os.sep, "/")
                     html = open(cand, encoding="utf-8", errors="replace").read()
+                    live["served"] += 1
                     return self._send(200, inject(html, rel))
                 ctype = mimetypes.guess_type(cand)[0] or "application/octet-stream"
                 with open(cand, "rb") as f:
@@ -385,29 +633,65 @@ def cmd_serve(args):
                     return self._send(400, json.dumps({"ok": False}), "application/json")
                 with LOCK:
                     st = read_json(state_path(state_dir), {"round": 0, "rounds": []})
-                    st["applied"] = max(int(st.get("applied", 0)),
-                                        int(payload.get("round") or 0))
-                    deferred = [d for d in st.get("deferred", []) if d]
-                    # Ids repeat across rounds, so deferrals are keyed
-                    # "<round>:<id>"; a bare id is qualified with the round
-                    # being acked, which is the round it came from.
-                    rnd = int(payload.get("round") or 0)
-                    def key(aid):
-                        return aid if ":" in str(aid) else "%d:%s" % (rnd, aid)
-                    for aid in payload.get("defer") or []:
-                        if key(aid) not in deferred:
-                            deferred.append(key(aid))
-                    resolved = {key(a) for a in payload.get("resolve") or []}
-                    st["deferred"] = [d for d in deferred if d not in resolved]
+                    unknown = apply_ack(st, payload)
+                    if unknown:
+                        # A result for an id that was never submitted is a
+                        # typo, and recording it would leave the real item
+                        # looking unreported. Say so instead.
+                        return self._send(400, json.dumps(
+                            {"ok": False, "error": "unknown result",
+                             "ids": unknown}), "application/json")
                     write_json(state_path(state_dir), st)
                 return self._send(200, json.dumps({"ok": True}), "application/json")
-            if path == PREFIX + "finish":
+            if path == PREFIX + "ready":
+                # Overlay beacon: the page parsed and the script ran.
+                try:
+                    payload = json.loads(raw or b"{}")
+                except json.JSONDecodeError:
+                    payload = {}
+                live["ready"] += 1
+                live["pages"][str(payload.get("page") or target_name)] = \
+                    time.strftime("%Y-%m-%dT%H:%M:%S")
+                return self._send(200, json.dumps({"ok": True}),
+                                  "application/json")
+            if path in (PREFIX + "finish", PREFIX + "end", PREFIX + "finalize"):
+                # active -> finishing -> finished.
+                #
+                # Finish no longer ends the review, because ending it here
+                # (and exiting a second later) lost whatever was still in
+                # flight: a round the agent was mid-way through applying, a
+                # thread about to be answered. It now opens a `finishing`
+                # phase — no new edits or threads, but everything already
+                # submitted still lands and open threads can still be
+                # answered — and the agent calls `finalize` once nothing is
+                # outstanding. `end` is the user's explicit override, which
+                # abandons the remainder and records exactly what it was.
                 with LOCK:
                     st = read_json(state_path(state_dir), {"round": 0})
-                    st["status"] = "finished"
+                    th = read_json(threads_path(state_dir)) or {}
+                    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    out = outstanding(st, th)
+                    if st.get("status") != "finished":
+                        if path == PREFIX + "finish":
+                            st["status"] = "finishing"
+                            st.setdefault("finishing_at", now)
+                        else:
+                            if path == PREFIX + "end":
+                                st["abandoned"] = out
+                            st["status"] = "finished"
+                            st.setdefault("finished_at", now)
                     write_json(state_path(state_dir), st)
-                self._send(200, json.dumps({"ok": True}), "application/json")
-                threading.Timer(1.0, lambda: os._exit(0)).start()
+                    status = st["status"]
+                self._send(200, json.dumps(
+                    {"ok": True, "status": status, "outstanding": out}),
+                    "application/json")
+                if status == "finished":
+                    # `finalize` is the agent saying it has read the last
+                    # event and written its summary, so it can be short. The
+                    # browser's End now leaves the full grace, because the
+                    # agent still has to be told.
+                    schedule_exit(2.0 if path == PREFIX + "finalize"
+                                  else FINISHED_GRACE)
                 return
             if path == PREFIX + "ask":
                 # Agent-opened thread, anchored to an annotation it can't
@@ -495,6 +779,38 @@ def cmd_serve(args):
                     write_json(threads_path(state_dir), th)
                 return self._send(200, json.dumps({"ok": True, "id": tid}),
                                   "application/json")
+            if path == PREFIX + "thread/resolve":
+                # Resolve is the non-destructive end of a thread: the
+                # discussion is kept and can be reopened. Deleting one
+                # (thread/dismiss) throws the transcript away, which is why
+                # the overlay keeps that behind its own confirmation.
+                try:
+                    payload = json.loads(raw or b"{}")
+                except json.JSONDecodeError:
+                    return self._send(400, json.dumps({"ok": False}), "application/json")
+                tid = payload.get("id")
+                with LOCK:
+                    th = read_json(threads_path(state_dir), dict(EMPTY_THREADS))
+                    t = next((x for x in th["threads"] if x["id"] == tid), None)
+                    if t is None:
+                        return self._send(404, json.dumps({"ok": False}),
+                                          "application/json")
+                    if payload.get("reopen"):
+                        t.pop("resolved", None)
+                        msgs = t.get("messages") or []
+                        if msgs and msgs[-1].get("who") == "user":
+                            # It went quiet while resolved and the cursors
+                            # moved on; without a bump the reader would never
+                            # hear about a thread that is pending again.
+                            k = "ask_seq" if t.get("owner") == "loop" else "seq"
+                            th[k] = int(th.get(k, 0)) + 1
+                    else:
+                        t["resolved"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                        close_loop_thread(state_dir, th, t)
+                    th["rev"] = int(th.get("rev", 0)) + 1
+                    write_json(threads_path(state_dir), th)
+                return self._send(200, json.dumps({"ok": True, "id": tid}),
+                                  "application/json")
             if path in (PREFIX + "thread", PREFIX + "thread/dismiss", PREFIX + "reply"):
                 try:
                     payload = json.loads(raw or b"{}")
@@ -507,11 +823,16 @@ def cmd_serve(args):
                 with LOCK:
                     th = read_json(tp, dict(EMPTY_THREADS))
                     if path == PREFIX + "thread/dismiss":
-                        kept = [t for t in th["threads"] if t["id"] != tid]
-                        if len(kept) == len(th["threads"]):
+                        gone = next((x for x in th["threads"]
+                                     if x["id"] == tid), None)
+                        if gone is None:
                             return self._send(404, json.dumps({"ok": False}),
                                               "application/json")
-                        th["threads"] = kept
+                        th["threads"] = [t for t in th["threads"]
+                                         if t["id"] != tid]
+                        # Deleting an ask card ends the question as surely as
+                        # resolving it does, and leaves even less behind.
+                        close_loop_thread(state_dir, th, gone)
                     else:
                         if not text:
                             return self._send(400, json.dumps({"ok": False}),
@@ -530,6 +851,9 @@ def cmd_serve(args):
                         who = "agent" if path == PREFIX + "reply" else "user"
                         t["messages"].append({"who": who, "text": text, "at": now})
                         if who == "user":
+                            # Writing into a resolved thread revives it; the
+                            # bump below is then what announces it.
+                            t.pop("resolved", None)
                             # Route by owner: a reply to a loop-owned thread is
                             # an instruction about an edit, so it must reach the
                             # review loop, not the watcher.
@@ -595,15 +919,22 @@ def cmd_url(args):
 
 def cmd_wait(args):
     state_dir = os.path.abspath(args.state)
-    if args.ack or args.defer or args.resolve:
+    results = parse_results(args.result)
+    if args.ack or args.defer or args.resolve or results:
         # Ack folded into the wait relaunch so it costs no extra agent step;
         # stdout stays reserved for the single event JSON line. If the server
         # is gone, the loop below reports server_gone.
         try:
             http_post(state_dir, "ack", {"round": args.ack,
                                          "defer": args.defer,
-                                         "resolve": args.resolve})
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError,
+                                         "resolve": args.resolve,
+                                         "results": results})
+        except urllib.error.HTTPError as e:
+            # A rejected result (unknown id) must not vanish into the wait —
+            # the item would read as unreported for the rest of the review.
+            print("ack rejected: HTTP %d %s" % (e.code, e.read().decode()[:200]),
+                  file=sys.stderr)
+        except (urllib.error.URLError, OSError,
                 SystemExit):  # http_post exits if server.json is missing
             pass
     sp = state_path(state_dir)
@@ -634,21 +965,42 @@ def cmd_wait(args):
             if want_rounds:
                 th = read_json(threads_path(state_dir))
                 if th and int(th.get("ask_seq", 0)) > args.asks_since:
-                    print(json.dumps(
-                        {"event": "asks", "ask_seq": th["ask_seq"],
-                         "pending": [p for p in pending_threads(th)
-                                     if p.get("owner")]}))
+                    ev = {"event": "asks", "ask_seq": th["ask_seq"],
+                          "pending": [p for p in pending_threads(th)
+                                      if p.get("owner")]}
+                    # Closing an ask card without answering also wakes the
+                    # loop, and leaves nothing in `pending` to explain why.
+                    w = withdrawn_asks(st, th)
+                    if w:
+                        ev["withdrawn"] = w
+                    print(json.dumps(ev))
                     return
             if st.get("status") == "finished":
-                # Threads still awaiting a reply are lost at this point: the
-                # server exits about a second from now, and posting a reply
-                # needs it alive. Delivering them as work would be a promise
-                # the shutdown can't keep, so name them instead and let the
-                # review loop say what went unanswered in its closing summary.
+                # Terminal. `unanswered` is what the user asked and nobody
+                # answered; `abandoned` is only set when they used End now,
+                # and names the work they chose to drop. Both go in the
+                # closing summary — a question the user asked and never got
+                # an answer to is the thing they notice afterwards.
                 th = read_json(threads_path(state_dir))
-                print(json.dumps({"event": "finished",
-                                  "unanswered": pending_threads(th) if th else []}))
+                ev = {"event": "finished",
+                      "unanswered": pending_threads(th) if th else []}
+                if st.get("abandoned"):
+                    ev["abandoned"] = st["abandoned"]
+                print(json.dumps(ev))
                 return
+            if want_rounds and st.get("status") == "finishing":
+                # The user pressed Finish. Deliver the outstanding list once
+                # (the loop re-runs with --finish-seen afterwards, so a loop
+                # that is blocked on a thread answer isn't spun), then hold
+                # until the last item clears and say so.
+                th = read_json(threads_path(state_dir))
+                out = outstanding(st, th or {})
+                if not out["total"]:
+                    print(json.dumps({"event": "finish_ready"}))
+                    return
+                if not args.finish_seen:
+                    print(json.dumps({"event": "finishing", "outstanding": out}))
+                    return
         th = read_json(threads_path(state_dir)) if want_comments else None
         if th and int(th.get("seq", 0)) > args.threads_since:
             # Stubs, not transcripts. Threads are answered by a watcher
@@ -681,11 +1033,13 @@ def pending_threads(th):
 
     Callers split the result on `owner`: loop-owned threads belong to the
     review loop's rounds channel, the rest to the watcher's comments channel.
+    A resolved thread is never pending: the user closed it, so nobody owes it
+    a reply and it does not hold up `finish`.
     """
     out = []
     for t in th.get("threads", []):
         msgs = t.get("messages") or []
-        if not msgs or msgs[-1].get("who") != "user":
+        if not msgs or msgs[-1].get("who") != "user" or t.get("resolved"):
             continue
         stub = {"id": t.get("id"), "n": t.get("n"),
                 "page": (t.get("anchor") or {}).get("page")}
@@ -697,6 +1051,37 @@ def pending_threads(th):
             stub["annotation"] = t.get("annotation")
         out.append(stub)
     return out
+
+
+def parse_results(items):
+    """`--result ID=STATUS[:MESSAGE]` into the wire form."""
+    out = []
+    for s in items or []:
+        aid, sep, rest = str(s).partition("=")
+        if not sep:
+            sys.exit("bad --result %r: expected ID=STATUS[:MESSAGE]" % s)
+        status, _, msg = rest.partition(":")
+        status = status.strip()
+        if status not in RESULT_STATES:
+            sys.exit("bad result status %r: expected one of %s"
+                     % (status, ", ".join(RESULT_STATES)))
+        rec = {"id": aid.strip(), "status": status}
+        if msg.strip():
+            rec["message"] = msg.strip()
+        out.append(rec)
+    return out
+
+
+def http_get(state_dir, path):
+    info = read_json(server_path(state_dir))
+    if not info or not info.get("url"):
+        return None
+    try:
+        with urllib.request.urlopen(info["url"] + PREFIX + path, timeout=5) as r:
+            return json.loads(r.read().decode())
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError,
+            json.JSONDecodeError):
+        return None
 
 
 def http_post(state_dir, path, payload):
@@ -747,9 +1132,47 @@ def cmd_ack(args):
     try:
         print(http_post(os.path.abspath(args.state), "ack",
                         {"round": args.round, "defer": args.defer,
-                         "resolve": args.resolve}))
+                         "resolve": args.resolve,
+                         "results": parse_results(args.result)}))
+    except urllib.error.HTTPError as e:
+        sys.exit("ack failed: HTTP %d %s" % (e.code, e.read().decode()[:200]))
     except (urllib.error.URLError, OSError) as e:
         sys.exit(f"ack failed: {e}")
+
+
+def cmd_finalize(args):
+    try:
+        print(http_post(os.path.abspath(args.state), "finalize", {}))
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as e:
+        sys.exit(f"finalize failed: {e}")
+
+
+def cmd_ready(args):
+    """Block until the overlay reports in, or explain why it never did."""
+    state_dir = os.path.abspath(args.state)
+    deadline = time.time() + args.timeout
+    last = None
+    while True:
+        last = http_get(state_dir, "status") or last
+        if last and last.get("ready"):
+            print(json.dumps({"ready": True, "pages": last.get("pages", {})}))
+            return
+        if time.time() > deadline:
+            break
+        time.sleep(0.5)
+    if last is None:
+        print(json.dumps({"ready": False, "reason": "server not reachable"}))
+        sys.exit(1)
+    # Distinguishing these two matters: one is the user not having opened the
+    # tab yet, the other is a page that loaded and silently has no overlay on
+    # it, which otherwise looks like a review where nobody says anything.
+    served = int(last.get("served", 0))
+    print(json.dumps({"ready": False, "served": served,
+                      "reason": "overlay did not run (page served %d time(s) "
+                                "— a Content-Security-Policy on the document "
+                                "is the usual cause)" % served if served else
+                                "page was never opened"}))
+    sys.exit(1)
 
 
 def cmd_revert(args):
@@ -807,6 +1230,9 @@ def main():
                    default="all")
     w.add_argument("--defer", action="append", default=[])
     w.add_argument("--resolve", action="append", default=[])
+    w.add_argument("--result", action="append", default=[],
+                   metavar="ID=STATUS[:MESSAGE]")
+    w.add_argument("--finish-seen", action="store_true")
     w.set_defaults(func=cmd_wait)
 
     r = sub.add_parser("reply")
@@ -834,7 +1260,18 @@ def main():
     a.add_argument("--round", type=int, required=True)
     a.add_argument("--defer", action="append", default=[])
     a.add_argument("--resolve", action="append", default=[])
+    a.add_argument("--result", action="append", default=[],
+                   metavar="ID=STATUS[:MESSAGE]")
     a.set_defaults(func=cmd_ack)
+
+    f = sub.add_parser("finalize")
+    f.add_argument("--state", required=True)
+    f.set_defaults(func=cmd_finalize)
+
+    rd = sub.add_parser("ready")
+    rd.add_argument("--state", required=True)
+    rd.add_argument("--timeout", type=int, default=90)
+    rd.set_defaults(func=cmd_ready)
 
     v = sub.add_parser("revert")
     v.add_argument("--state", required=True)

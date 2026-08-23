@@ -24,10 +24,17 @@
     else TOKEN = sessionStorage.getItem("hrToken") || "";
   } catch (e) {}
   // Server-relative path of this page and of the file the review was launched
-  // on (both injected by the server). Anchors carry PAGE so one round can
-  // span multiple pages.
-  var PAGE = window.__hrPage || "";
-  var TARGET = window.__hrTarget || PAGE;
+  // on, both read from data-* attributes the server puts on this script tag.
+  // Not an inline <script>: a document with a strict CSP drops one silently,
+  // and the overlay would come up not knowing which page it is on. Anchors
+  // carry PAGE so one round can span multiple pages.
+  var CFG = (function () {
+    var s = document.currentScript ||
+      document.querySelector("script[data-hr-page]");
+    return (s && s.dataset) || {};
+  })();
+  var PAGE = CFG.hrPage || "";
+  var TARGET = CFG.hrTarget || PAGE;
   function post(path, body) {
     return fetch(API + path, {
       method: "POST",
@@ -46,7 +53,21 @@
   function isDeferred(round, it) {
     return deferred.indexOf(round + ":" + it.id) !== -1;
   }
+  // Per-item outcomes the agent reported, keyed "<round>:<id>".
+  var results = {};
+  function resultOf(round, it) { return results[round + ":" + it.id] || null; }
+  // An item whose round was acked normally drops out of the panel. One that
+  // was deferred, or that failed / was skipped, stays: the user has to be
+  // able to read what happened to it.
+  function heldBack(round, it) {
+    if (isDeferred(round, it)) return true;
+    var r = resultOf(round, it);
+    return !!(r && r.status !== "applied");
+  }
   var progress = { in_progress: 0, completed: 0 };  // server-side round counts
+  // active | finishing | finished, from the poll; drives the finishing panel.
+  var reviewStatus = "active";
+  var outstandingNow = null;
   var threads = [];      // comment threads, fetched from the server
   var lastRev = -1;      // threads.json revision last rendered
   var counter = 0;
@@ -362,33 +383,58 @@
   }
 
   // ---------- modal note entry ----------
+  var modalSeq = 0;
   function ask(title, sub, placeholder, initial) {
     return new Promise(function (resolve) {
+      var uid = "hr-m" + (++modalSeq);
       var wrap = el("div", { id: "hr-modal" });
-      wrap.appendChild(el("div", { class: "hr-modal-card" },
-        '<div class="hr-modal-t"></div>' +
-        '<div class="hr-modal-sub"></div>' +
-        '<textarea class="hr-modal-ta" rows="4"></textarea>' +
+      wrap.appendChild(el("div", { class: "hr-modal-card", role: "dialog",
+                                   "aria-modal": "true",
+                                   "aria-labelledby": uid + "-t",
+                                   "aria-describedby": uid + "-s" },
+        '<div class="hr-modal-t" id="' + uid + '-t"></div>' +
+        '<div class="hr-modal-sub" id="' + uid + '-s"></div>' +
+        '<label class="hr-sr" for="' + uid + '-ta"></label>' +
+        '<textarea class="hr-modal-ta" id="' + uid + '-ta" rows="4"></textarea>' +
         '<div class="hr-modal-b"><span class="hr-modal-hint"></span>' +
-        '<button class="hr-cancel">Cancel</button>' +
-        '<button class="hr-ok">Save</button></div>'));
+        '<button type="button" class="hr-cancel">Cancel</button>' +
+        '<button type="button" class="hr-ok">Save</button></div>'));
       wrap.querySelector(".hr-modal-t").textContent = title;
       wrap.querySelector(".hr-modal-sub").textContent = sub || "";
+      wrap.querySelector(".hr-sr").textContent = title;
       wrap.querySelector(".hr-modal-hint").textContent =
         (navigator.platform.indexOf("Mac") > -1 ? "⌘" : "ctrl") + "↵ save · esc cancel";
       var ta = wrap.querySelector(".hr-modal-ta");
       ta.placeholder = placeholder || "";
       ta.value = initial || "";
+      // Focus goes back where it came from on close, so a keyboard user is
+      // not dumped at the top of the document after every note.
+      var prev = document.activeElement;
       document.body.appendChild(wrap);
       ta.focus();
       ta.setSelectionRange(ta.value.length, ta.value.length);
-      function done(v) { wrap.remove(); resolve(v); }
+      function done(v) {
+        wrap.remove();
+        try { if (prev && prev.isConnected) prev.focus(); } catch (e) {}
+        resolve(v);
+      }
       wrap.querySelector(".hr-ok").onclick = function () { done(ta.value.trim()); };
       wrap.querySelector(".hr-cancel").onclick = function () { done(null); };
       wrap.addEventListener("mousedown", function (e) { if (e.target === wrap) done(null); });
+      // Tab must not escape into the page behind the dialog.
+      wrap.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") { e.stopPropagation(); done(null); return; }
+        if (e.key !== "Tab") return;
+        var f = wrap.querySelectorAll("textarea, button");
+        var first = f[0], last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault(); last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault(); first.focus();
+        }
+      });
       ta.addEventListener("keydown", function (e) {
         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) done(ta.value.trim());
-        else if (e.key === "Escape") { e.stopPropagation(); done(null); }
       });
     });
   }
@@ -564,17 +610,28 @@
     if (note) postThread(null, note, t.id);
   }
 
+  // Delete throws the transcript away, so it stays behind a second click.
+  // Resolve is the everyday close: the discussion is kept, stops awaiting a
+  // reply, and can be reopened.
   var dismissArmed = {};
   function dismissThread(id) {
     if (!dismissArmed[id]) {
       dismissArmed[id] = setTimeout(function () { delete dismissArmed[id]; }, 3500);
-      toast("Click ✕ again to dismiss this thread.");
+      toast("Click ✕ again to delete this thread and its replies.");
       return;
     }
     clearTimeout(dismissArmed[id]);
     delete dismissArmed[id];
     post("thread/dismiss", { id: id })
-      .then(function () { toast("Thread dismissed."); fetchThreads(); })
+      .then(function () { toast("Thread deleted."); fetchThreads(); })
+      .catch(function () {});
+  }
+  function resolveThread(id, reopen) {
+    post("thread/resolve", { id: id, reopen: !!reopen })
+      .then(function () {
+        toast(reopen ? "Thread reopened." : "Thread resolved — kept in history.");
+        fetchThreads();
+      })
       .catch(function () {});
   }
 
@@ -592,13 +649,16 @@
   var CARD_W = 260;
 
   function buildCard(t) {
-    var card = el("div", { class: "hr-th", title: "Scroll to target" });
+    var card = el("div", { class: "hr-th", role: "group",
+                           "aria-label": "Comment C" + t.n });
     var head = el("div", { class: "hr-th-h" });
     head.appendChild(el("span", { class: "hr-th-n" }, "C" + t.n));
     var q = el("span", { class: "hr-th-q" });
     q.textContent = threadQuote(t);
     head.appendChild(q);
-    var rm = el("span", { class: "hr-rm", title: "dismiss thread" }, "×");
+    var rm = el("button", { type: "button", class: "hr-rm",
+                            "aria-label": "Delete comment C" + t.n,
+                            title: "delete thread" }, "×");
     rm.onclick = function (e) { e.stopPropagation(); dismissThread(t.id); };
     head.appendChild(rm);
     card.appendChild(head);
@@ -625,26 +685,88 @@
     }
     card.appendChild(body);
     var act = el("div", { class: "hr-th-a" });
-    var rep = el("button", { class: "hr-th-reply" }, "Reply");
+    if (t._t || t._r) {
+      // The whole card is click-to-scroll for the mouse, but that is not
+      // reachable from the keyboard and a card is not a button (it contains
+      // buttons), so the action gets its own control.
+      var go = el("button", { type: "button", class: "hr-th-go",
+                              "aria-label": "Scroll to the content C" + t.n +
+                                            " is about" }, "Go to");
+      go.onclick = function (e) { e.stopPropagation(); scrollToThread(t); };
+      act.appendChild(go);
+    }
+    var res = el("button", { type: "button", class: "hr-th-resolve",
+                             "aria-label": "Resolve comment C" + t.n },
+                 "Resolve");
+    res.onclick = function (e) { e.stopPropagation(); resolveThread(t.id); };
+    act.appendChild(res);
+    var rep = el("button", { type: "button", class: "hr-th-reply" }, "Reply");
+    rep.setAttribute("aria-label", "Reply to comment C" + t.n);
     rep.onclick = function (e) { e.stopPropagation(); replyThread(t); };
     act.appendChild(rep);
     card.appendChild(act);
-    card.onclick = function () {
-      if (t._t && t._t.scrollIntoView) t._t.scrollIntoView({ block: "center", behavior: "smooth" });
-    };
+    card.onclick = function () { scrollToThread(t); };
     return card;
+  }
+
+  function scrollToThread(t) {
+    var n = t._t || (t._r && t._r.startContainer &&
+      (t._r.startContainer.nodeType === 1 ? t._r.startContainer
+                                          : t._r.startContainer.parentElement));
+    if (n && n.scrollIntoView) n.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 
   function renderThreads() {
     if (!commentsLayer) return;
     commentsLayer.innerHTML = "";
     threads.forEach(function (t) {
-      // cards only for this page's threads; other pages render their own
-      if (pageOf(t.anchor) !== PAGE) { t._card = null; return; }
+      // cards only for this page's live threads; other pages render their
+      // own, and resolved ones move to the panel's history section
+      if (pageOf(t.anchor) !== PAGE || t.resolved) { t._card = null; return; }
       t._card = buildCard(t);
       commentsLayer.appendChild(t._card);
     });
     positionThreads();
+    renderResolved();
+  }
+
+  // Resolved threads keep their transcript but leave the margin: they are
+  // listed, collapsed, in the panel, and can be reopened from there.
+  var RES_OPEN_KEY = "hrResOpen";
+  function renderResolved() {
+    if (!resolvedEl || uiTorn) return;
+    var done = threads.filter(function (t) { return t.resolved; });
+    resolvedEl.style.display = done.length ? "" : "none";
+    if (!done.length) return;
+    var open = false;
+    try { open = sessionStorage.getItem(RES_OPEN_KEY) === "1"; } catch (e) {}
+    resolvedHead.textContent = (open ? "▾" : "▸") + " Resolved (" + done.length + ")";
+    resolvedHead.setAttribute("aria-expanded", open ? "true" : "false");
+    resolvedList.style.display = open ? "" : "none";
+    if (!open) return;
+    resolvedList.innerHTML = "";
+    done.forEach(function (t) {
+      var row = el("div", { class: "hr-item hr-res-item" });
+      row.appendChild(el("span", { class: "hr-num" }, "C" + t.n));
+      var meta = el("div", { class: "hr-meta" });
+      meta.appendChild(el("div", { class: "hr-q" },
+        escapeHtml(threadQuote(t))));
+      var msgs = t.messages || [];
+      if (msgs.length) {
+        meta.appendChild(el("div", { class: "hr-note" },
+          escapeHtml(msgs[msgs.length - 1].text.slice(0, 80))));
+      }
+      if (pageOf(t.anchor) !== PAGE) {
+        meta.appendChild(el("div", { class: "hr-page-tag" },
+          escapeHtml(pageOf(t.anchor))));
+      }
+      row.appendChild(meta);
+      var re = el("button", { type: "button", class: "hr-reopen",
+                              "aria-label": "Reopen comment C" + t.n }, "Reopen");
+      re.onclick = function (e) { e.stopPropagation(); resolveThread(t.id, true); };
+      row.appendChild(re);
+      resolvedList.appendChild(row);
+    });
   }
 
   function positionThreads() {
@@ -822,6 +944,7 @@
     });
     // threads get an anchor box only — the margin card carries the label
     threads.forEach(function (t) {
+      if (t.resolved) return;
       var r = targetRect(t);
       if (!r) return;
       var box = el("div", { class: "hr-box k-comment" });
@@ -833,27 +956,39 @@
   }
 
   // ---------- toolbar ----------
-  var listEl, modeEl, bar, submitBtn, statusEl;
+  var listEl, modeEl, bar, submitBtn, statusEl, finishBtn;
   var inflightEl, inflightHead, inflightList;
+  var resolvedEl, resolvedHead, resolvedList;
+  var finishingEl, finishingMsg;
+  var uiTorn = false;
   var IF_OPEN_KEY = "hrIfOpen";
   function updateSubmit() {
-    if (!submitBtn) return;
-    submitBtn.disabled = !anns.length;
-    submitBtn.textContent = anns.length ? "Submit " + anns.length : "Submit";
+    if (!submitBtn || uiTorn) return;
+    var closed = reviewStatus !== "active";
+    submitBtn.disabled = !anns.length || closed;
+    submitBtn.textContent = closed ? "Closed"
+      : anns.length ? "Submit " + anns.length : "Submit";
   }
   // Status line for rapid sessions where the user batches ahead of the agent:
   // submitted-but-not-yet-acked items are "in progress", pending panel items
   // are "not submitted", acked rounds are "completed".
   function renderStatus() {
-    if (!statusEl) return;
+    if (!statusEl || uiTorn) return;
     var total = progress.in_progress + progress.completed + anns.length +
       deferred.length;
+    var bad = 0;
+    for (var k in results) {
+      if (results.hasOwnProperty(k) && results[k].status !== "applied" &&
+          results[k].status !== "deferred") bad++;
+    }
     statusEl.style.display = total ? "" : "none";
     statusEl.textContent = progress.in_progress + " in progress · " +
       anns.length + " not submitted · " + progress.completed + " completed" +
-      (deferred.length ? " · " + deferred.length + " awaiting you" : "");
+      (deferred.length ? " · " + deferred.length + " awaiting you" : "") +
+      (bad ? " · " + bad + " not applied" : "");
   }
   function renderList() {
+    if (uiTorn) return;
     updateSubmit();
     renderStatus();
     listEl.innerHTML = "";
@@ -863,10 +998,15 @@
       return;
     }
     anns.forEach(function (a) {
-      var item = el("div", { class: "hr-item k-" + a.kind,
-                             title: isForeign(a) ? "Open " + pageOf(a.anchor) : "Scroll to target" });
+      var item = el("div", { class: "hr-item k-" + a.kind });
       var q = a.anchor.quote || a.anchor.snippet || a.anchor.selector || "";
-      item.appendChild(el("span", { class: "hr-num" }, String(a.n)));
+      // The row's own action is a button rather than a click handler on the
+      // div: it is the only way to reach it from the keyboard, and buttons
+      // cannot be nested, so edit/remove sit outside it as siblings.
+      var open = el("button", { type: "button", class: "hr-open",
+                                title: isForeign(a) ? "Open " + pageOf(a.anchor)
+                                                    : "Scroll to target" });
+      open.appendChild(el("span", { class: "hr-num" }, String(a.n)));
       var meta = el("div", { class: "hr-meta" });
       meta.appendChild(el("div", { class: "hr-kind" }, a.kind));
       meta.appendChild(el("div", { class: "hr-q" }, escapeHtml(q.replace(/\s+/g, " ").slice(0, 80))));
@@ -881,19 +1021,24 @@
         meta.appendChild(el("div", { class: "hr-lost" },
           "anchor not found on the current page — remove (×) and re-add"));
       }
-      item.appendChild(meta);
-      if (a.note != null) {
-        var ed = el("span", { class: "hr-ed", title: "edit note" }, "✎");
-        ed.onclick = function (e) { e.stopPropagation(); editAnn(a); };
-        item.appendChild(ed);
-      }
-      var rm = el("span", { class: "hr-rm", title: "remove" }, "×");
-      rm.onclick = function (e) { e.stopPropagation(); remove(a.id); };
-      item.appendChild(rm);
-      item.onclick = function () {
+      open.appendChild(meta);
+      open.onclick = function () {
         if (isForeign(a)) { location.href = "/" + encodeURI(pageOf(a.anchor)); return; }
         if (a._t && a._t.scrollIntoView) a._t.scrollIntoView({ block: "center", behavior: "smooth" });
       };
+      item.appendChild(open);
+      if (a.note != null) {
+        var ed = el("button", { type: "button", class: "hr-ed",
+                                "aria-label": "Edit the note on #" + a.n,
+                                title: "edit note" }, "✎");
+        ed.onclick = function (e) { e.stopPropagation(); editAnn(a); };
+        item.appendChild(ed);
+      }
+      var rm = el("button", { type: "button", class: "hr-rm",
+                              "aria-label": "Remove annotation #" + a.n,
+                              title: "remove" }, "×");
+      rm.onclick = function (e) { e.stopPropagation(); remove(a.id); };
+      item.appendChild(rm);
       listEl.appendChild(item);
     });
   }
@@ -901,21 +1046,24 @@
   // the agent's ack marks their round applied — so the user can re-read what's
   // in flight and catch a mis-marked edit early.
   function renderInflight() {
-    if (!inflightEl) return;
+    if (!inflightEl || uiTorn) return;
     var total = 0;
     inflight.forEach(function (g) { total += g.items.length; });
     inflightEl.style.display = total ? "" : "none";
     if (!total) return;
     var open = false;
     try { open = sessionStorage.getItem(IF_OPEN_KEY) === "1"; } catch (e) {}
-    var waiting = 0;
+    var waiting = 0, reported = 0;
     inflight.forEach(function (g) {
       g.items.forEach(function (it) {
         if (isDeferred(g.round, it)) waiting++;
+        else if (resultOf(g.round, it)) reported++;
       });
     });
     inflightHead.textContent = (open ? "▾" : "▸") + " In progress (" + total + ") — " +
-      (waiting === total ? "waiting on your reply" : "applying…");
+      (waiting === total ? "waiting on your reply" :
+       reported === total ? "see results" : "applying…");
+    inflightHead.setAttribute("aria-expanded", open ? "true" : "false");
     inflightList.style.display = open ? "" : "none";
     if (!open) return;
     inflightList.innerHTML = "";
@@ -931,6 +1079,14 @@
         meta.appendChild(el("div", { class: "hr-q" },
           escapeHtml(q.replace(/\s+/g, " ").slice(0, 80))));
         if (it.note) meta.appendChild(el("div", { class: "hr-note" }, escapeHtml(it.note)));
+        // What actually happened to this item, once the agent has said. An
+        // edit that failed or was skipped otherwise reads as applied.
+        var res = results[g.round + ":" + it.id];
+        if (res && res.status !== "applied") {
+          var line = el("div", { class: "hr-result r-" + res.status });
+          line.textContent = res.status + (res.message ? " — " + res.message : "");
+          meta.appendChild(line);
+        }
         if (pageOf(a) !== PAGE) {
           meta.appendChild(el("div", { class: "hr-page-tag" }, escapeHtml(pageOf(a))));
         }
@@ -946,6 +1102,11 @@
   }
 
   function setTool(t) {
+    if (reviewStatus !== "active") {
+      toast("The review is finishing — no new edits or comments. You can " +
+        "still reply to open comments.", 4000);
+      return;
+    }
     tool = t;
     mode = "annotate";
     document.body.classList.add("hr-annotating");
@@ -959,12 +1120,22 @@
     refreshButtons();
   }
   function refreshButtons() {
+    if (uiTorn || !bar || !bar.querySelector("#hr-browse")) return;
+    var closed = reviewStatus !== "active";
     TOOLS.forEach(function (t) {
-      bar.querySelector(".hr-" + t).classList.toggle("hr-active", mode === "annotate" && tool === t);
+      var b = bar.querySelector(".hr-" + t);
+      var on = mode === "annotate" && tool === t;
+      b.classList.toggle("hr-active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      b.disabled = closed;
     });
-    bar.querySelector("#hr-browse").classList.toggle("hr-active", mode === "browse");
-    modeEl.textContent = mode === "annotate" ? tool + " mode" : "browsing";
-    modeEl.className = mode === "annotate" && tool ? "k-" + tool : "";
+    var br = bar.querySelector("#hr-browse");
+    br.classList.toggle("hr-active", mode === "browse");
+    br.setAttribute("aria-pressed", mode === "browse" ? "true" : "false");
+    if (finishBtn) finishBtn.disabled = closed;
+    modeEl.textContent = closed ? "finishing"
+      : mode === "annotate" ? tool + " mode" : "browsing";
+    modeEl.className = !closed && mode === "annotate" && tool ? "k-" + tool : "";
   }
 
   var submitArmed = null;
@@ -1001,8 +1172,10 @@
     } catch (err) { toast("Submit failed: " + err); updateSubmit(); return; }
     // optimistic: the poll confirms within a second
     progress.in_progress += payload.annotations.length;
+    // `id` has to travel with the item: the server keys deferrals and results
+    // "<round>:<id>", so an item without one can never be matched to either.
     inflight.push({ round: round, items: good.map(function (a) {
-      return { n: a.n, kind: a.kind, anchor: a.anchor, note: a.note };
+      return { id: a.id, n: a.n, kind: a.kind, anchor: a.anchor, note: a.note };
     }) });
     persistInflight();
     anns = lost; // held-back items stay in the panel for re-adding
@@ -1014,6 +1187,10 @@
     toast("Submitted — the agent is applying edits; the page refreshes when the round is done.", 9000);
   }
 
+  // Finish opens the finishing phase rather than ending the review outright:
+  // no new edits or comments, but whatever is already submitted still gets
+  // applied and open threads can still be answered. The review ends when the
+  // agent has nothing left (it calls finalize) or when the user says End now.
   var finishArmed = null;
   async function finish() {
     if (anns.length && !finishArmed) {
@@ -1031,17 +1208,93 @@
       return;
     }
     anns = [];
-    inflight = [];
     persist();
+    renderList();
+    layout();
+    setStatus("finishing", null);
+  }
+
+  var endArmed = null;
+  async function endNow() {
+    var n = outstandingNow ? outstandingNow.total : 0;
+    if (n && !endArmed) {
+      endArmed = setTimeout(function () { endArmed = null; }, 4000);
+      toast("Ending now abandons " + n + " outstanding item" +
+        (n > 1 ? "s" : "") + " — click End now again to confirm.", 4000);
+      return;
+    }
+    clearTimeout(endArmed);
+    endArmed = null;
+    var resp = null, body = null;
+    try {
+      resp = await post("end", {});
+      body = await resp.json();
+    } catch (e) {}
+    if (!resp || !resp.ok) {
+      toast("End failed — the review server is unreachable. You can close the tab.", 5000);
+      return;
+    }
+    // The response carries what was outstanding at the moment it ended, which
+    // is what the agent is about to be told; name it here too rather than
+    // closing with a bare "complete" over work the user just dropped.
+    setStatus("finished", (body && body.outstanding) || null);
+  }
+
+  function setStatus(s, abandoned) {
+    if (s === reviewStatus) {
+      if (s === "finishing") renderFinishing();
+      return;
+    }
+    reviewStatus = s;
+    if (s === "finishing") {
+      setBrowse();
+      renderFinishing();
+    } else if (s === "finished") {
+      showFinished(abandoned);
+    }
+    refreshButtons();
+    updateSubmit();
+  }
+
+  function renderFinishing() {
+    if (!finishingEl || uiTorn) return;
+    finishingEl.style.display = reviewStatus === "finishing" ? "" : "none";
+    if (reviewStatus !== "finishing") return;
+    var o = outstandingNow || { unapplied: [], deferred: [], threads: [], total: 0 };
+    var parts = [];
+    if (o.unapplied.length) parts.push(o.unapplied.length + " edit(s) still being applied");
+    if (o.deferred.length) parts.push(o.deferred.length + " awaiting your reply");
+    if (o.threads.length) parts.push(o.threads.length + " comment(s) awaiting a reply");
+    finishingMsg.textContent = parts.length
+      ? "Finishing — " + parts.join(", ") + ". You can still reply to comments."
+      : "Finishing — all work is done. The review closes in a moment.";
+  }
+
+  function showFinished(abandoned) {
+    var n = abandoned ? abandoned.total : 0;
+    // The panel is replaced wholesale, so every renderer has to stop: the
+    // 1s poll keeps running and would otherwise be writing into detached
+    // nodes for as long as the tab stays open.
+    uiTorn = true;
+    bar.innerHTML = "";
+    var done = el("div", { id: "hr-empty", role: "status" });
+    done.textContent = n
+      ? "Review ended with " + n + " item(s) left unfinished — the agent has " +
+        "been told which. You can close this tab."
+      : "Review complete. You can close this tab.";
+    bar.appendChild(done);
+    inflight = [];
     persistInflight();
-    bar.innerHTML = '<div id="hr-empty">Review complete. You can close this tab.</div>';
   }
 
   // ---------- toast ----------
   var toastTimer;
   function toast(msg, ms) {
     var t = document.getElementById("hr-toast");
-    if (!t) { t = el("div", { id: "hr-toast" }); document.body.appendChild(t); }
+    if (!t) {
+      t = el("div", { id: "hr-toast", role: "status", "aria-live": "polite" });
+      document.body.appendChild(t);
+    }
     t.textContent = msg;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.remove(); }, ms || 2500);
@@ -1116,8 +1369,12 @@
   var baseMtime = null, lastMtime = null, lastChangeAt = 0, appliedBase = null;
   setInterval(function () {
     fetch(API + "mtime?page=" + encodeURIComponent(PAGE), { cache: "no-store" })
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
       .then(function (d) {
+        netOk();
         var now = Date.now();
         var applied = d.applied || 0;
         if (baseMtime === null) {
@@ -1135,16 +1392,19 @@
         progress.in_progress = d.in_progress || 0;
         progress.completed = d.completed || 0;
         deferred = d.deferred || [];
+        results = d.results || {};
+        outstandingNow = d.outstanding || null;
+        setStatus(d.status || "active", d.abandoned || null);
         // An acked round drops out of the panel, except for items the agent
-        // deferred: those were not applied and are waiting on the user, so
-        // their cards stay until the agent resolves them.
+        // deferred or reported as anything other than applied: those are
+        // waiting on the user or need reading, so their cards stay.
         var before = 0, after = 0;
         inflight.forEach(function (g) { before += g.items.length; });
         var kept = [];
         inflight.forEach(function (g) {
           if (g.round > applied) { kept.push(g); after += g.items.length; return; }
           var items = g.items.filter(function (it) {
-            return isDeferred(g.round, it);
+            return heldBack(g.round, it);
           });
           if (items.length) { kept.push({ round: g.round, items: items }); after += items.length; }
         });
@@ -1154,12 +1414,31 @@
         }
         renderInflight();
         renderStatus();
-      }).catch(function () {});
+      }).catch(netFail);
   }, 1000);
+
+  // ---------- connection health ----------
+  // The poll is the overlay's heartbeat. Swallowing its failures left a page
+  // that looked fine but was delivering nothing — the server could have died
+  // ten minutes ago. Three consecutive failures is past a stray blip.
+  var netFails = 0, offlineEl = null;
+  function netFail() {
+    if (++netFails < 3 || offlineEl) return;
+    offlineEl = el("div", { id: "hr-offline", role: "status" });
+    offlineEl.textContent =
+      "Review server unreachable — annotations you have already made are " +
+      "kept in this tab, but nothing is reaching the agent.";
+    document.body.appendChild(offlineEl);
+  }
+  function netOk() {
+    netFails = 0;
+    if (offlineEl) { offlineEl.remove(); offlineEl = null; }
+  }
 
   // ---------- build UI ----------
   function build() {
-    bar = el("div", { id: "hr-toolbar" });
+    bar = el("div", { id: "hr-toolbar", role: "region",
+                      "aria-label": "HTML Review annotation panel" });
     bar.appendChild(el("div", { id: "hr-title" },
       "<span class=\"hr-tt\">HTML Review</span>" +
       "<span class=\"hr-title-r\"><span id=\"hr-mode\">browsing</span>" +
@@ -1170,7 +1449,9 @@
     var labels = { comment: "Comment", custom: "Custom", replace: "Replace",
                    "delete": "Delete", insert: "Insert" };
     function toolButton(t) {
-      var b = el("button", { class: "hr-tool hr-" + t }, '<i class="hr-chip"></i>' + labels[t]);
+      var b = el("button", { type: "button", class: "hr-tool hr-" + t,
+                             "aria-pressed": "false" },
+                 '<i class="hr-chip" aria-hidden="true"></i>' + labels[t]);
       b.onclick = function () { setTool(t); };
       return b;
     }
@@ -1179,15 +1460,20 @@
     bar.appendChild(row1);
     var row2 = el("div", { class: "hr-row" });
     ["comment", "custom"].forEach(function (t) { row2.appendChild(toolButton(t)); });
-    var browseBtn = el("button", { id: "hr-browse", title: "Interact with the page normally" }, "Browse");
+    var browseBtn = el("button", { type: "button", id: "hr-browse",
+                                   "aria-pressed": "true",
+                                   title: "Interact with the page normally" },
+                       "Browse");
     browseBtn.onclick = setBrowse;
     row2.appendChild(browseBtn);
     bar.appendChild(row2);
     listEl = el("div", { id: "hr-list" });
     bar.appendChild(listEl);
     inflightEl = el("div", { id: "hr-inflight" });
-    inflightHead = el("div", { id: "hr-if-head",
-                               title: "Submitted, awaiting the agent" });
+    inflightHead = el("button", { type: "button", id: "hr-if-head",
+                                  "aria-expanded": "false",
+                                  "aria-controls": "hr-if-list",
+                                  title: "Submitted, awaiting the agent" });
     inflightHead.onclick = function () {
       try {
         sessionStorage.setItem(IF_OPEN_KEY,
@@ -1199,22 +1485,50 @@
     inflightEl.appendChild(inflightHead);
     inflightEl.appendChild(inflightList);
     bar.appendChild(inflightEl);
+    resolvedEl = el("div", { id: "hr-resolved" });
+    resolvedHead = el("button", { type: "button", id: "hr-res-head",
+                                  "aria-expanded": "false",
+                                  "aria-controls": "hr-res-list",
+                                  title: "Resolved comment threads" });
+    resolvedHead.onclick = function () {
+      try {
+        sessionStorage.setItem(RES_OPEN_KEY,
+          sessionStorage.getItem(RES_OPEN_KEY) === "1" ? "0" : "1");
+      } catch (e) {}
+      renderResolved();
+    };
+    resolvedList = el("div", { id: "hr-res-list" });
+    resolvedEl.appendChild(resolvedHead);
+    resolvedEl.appendChild(resolvedList);
+    bar.appendChild(resolvedEl);
+    finishingEl = el("div", { id: "hr-finishing" });
+    finishingMsg = el("div", { id: "hr-fin-msg", role: "status" });
+    finishingEl.appendChild(finishingMsg);
+    var endBtn = el("button", { type: "button", id: "hr-end" }, "End now");
+    endBtn.title = "End the review immediately, abandoning anything still outstanding";
+    endBtn.onclick = endNow;
+    finishingEl.appendChild(endBtn);
+    finishingEl.style.display = "none";
+    bar.appendChild(finishingEl);
     var actions = el("div", { id: "hr-actions" });
-    submitBtn = el("button", { id: "hr-submit" }, "Submit");
+    submitBtn = el("button", { type: "button", id: "hr-submit" }, "Submit");
     submitBtn.onclick = submit;
-    var fin = el("button", { id: "hr-finish" }, "Finish");
-    fin.onclick = finish;
+    finishBtn = el("button", { type: "button", id: "hr-finish" }, "Finish");
+    finishBtn.onclick = finish;
     actions.appendChild(submitBtn);
-    actions.appendChild(fin);
+    actions.appendChild(finishBtn);
     bar.appendChild(actions);
-    statusEl = el("div", { id: "hr-status" });
+    statusEl = el("div", { id: "hr-status", role: "status" });
     bar.appendChild(statusEl);
 
+    markers.setAttribute("aria-hidden", "true");
     document.body.appendChild(markers);
     linksSvg = document.createElementNS(SVG_NS, "svg");
     linksSvg.setAttribute("id", "hr-links");
+    linksSvg.setAttribute("aria-hidden", "true");
     document.body.appendChild(linksSvg);
-    commentsLayer = el("div", { id: "hr-comments" });
+    commentsLayer = el("div", { id: "hr-comments", role: "region",
+                                "aria-label": "Comment threads" });
     document.body.appendChild(commentsLayer);
     document.body.appendChild(bar);
     modeEl = bar.querySelector("#hr-mode");
@@ -1241,6 +1555,11 @@
     });
     window.addEventListener("scroll", layout, true);
     window.addEventListener("resize", layout);
+
+    // Beacon: the overlay parsed and ran. Without it a page whose CSP blocked
+    // the script looks, from the agent's side, exactly like a review the user
+    // simply hasn't started yet.
+    post("ready", { page: PAGE }).catch(function () {});
   }
 
   if (document.readyState === "loading") {

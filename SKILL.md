@@ -25,8 +25,11 @@ names the page it was made on. Separately, the user can start **comment threads*
 Comment tool) on selected text or elements — those are discussion, not edits.
 Threads render as cards in the page's right margin, tied to the anchored
 content by a thin leader line; a long-lived read-only **watcher** sub-agent
-answers them and the cards update live, with no file change involved. The loop
-ends when the user clicks **Finish**.
+answers them and the cards update live, with no file change involved. Clicking
+**Finish** does not end the review outright: it opens a finishing phase where
+no new edits or comments can start but everything already submitted still
+lands and open threads can still be answered. The review ends when you call
+`finalize`, or when the user overrides with **End now**.
 
 ## Inputs
 
@@ -55,13 +58,22 @@ STATE="$(mktemp -d)"
 python3 "$SKILL_DIR/server.py" serve --file "$FILE" --state "$STATE"   # run in background
 URL="$(python3 "$SKILL_DIR/server.py" url --state "$STATE")"
 python3 -m webbrowser "$URL"   # cross-platform; `open`/`xdg-open` also fine
+python3 "$SKILL_DIR/server.py" ready --state "$STATE" --timeout 90
 ```
 
-Start `serve` with the Bash tool's background mode; it runs until the user
-clicks Finish (or the tab is closed for an hour). Tell the user the page is open
-at `$URL`: edit tools (Custom / Replace / Delete / Insert) mark changes that are
+Start `serve` with the Bash tool's background mode; it runs until the review
+ends (or the tab is closed for an hour). Tell the user the page is open at
+`$URL`: edit tools (Custom / Replace / Delete / Insert) mark changes that are
 batched with **Submit**, the Comment tool starts a live discussion thread shown
-as a margin card beside the anchored content, and **Finish** ends the review.
+as a margin card beside the anchored content, and **Finish** closes the review
+to new input.
+
+`ready` blocks until the overlay in the browser reports in. If it exits
+non-zero, say so rather than settling in to wait for annotations that cannot
+arrive: `"reason":"page was never opened"` means the tab is not up yet (offer
+the URL again), and `"overlay did not run"` means the page loaded without the
+overlay — a `Content-Security-Policy` on the document is the usual cause, and
+the review cannot proceed until it is relaxed for this file.
 
 **2. Spawn the comment watcher** (see **The watcher** below) as a background
 sub-agent, once, right after the server is up. It owns comment threads for the
@@ -72,7 +84,8 @@ channel, with two cursors (`round` and `aseq`, both starting at 0):
 
 ```bash
 python3 "$SKILL_DIR/server.py" wait --state "$STATE" --events rounds \
-    --since <round> --asks-since <aseq> --ack <round>
+    --since <round> --asks-since <aseq> --ack <round> \
+    --result <id>=applied --result <id>=failed:'why'
 ```
 
 Keep it alive at all times, relaunched as soon as it returns, and run it with
@@ -105,6 +118,13 @@ nothing you do to the files delays it. Both channels report `finished`,
   be applied, say so in chat and leave the round unacked; the watcher keeps
   running regardless. If the user submitted more than once
   since your last wait, this includes all of those annotations, oldest first.
+  Pass a `--result` for every annotation whose outcome was not a plain
+  application — `failed`, `skipped`, or `reverted`, with a short reason after
+  a colon. The user reads it beside the item in the panel. Acking without one
+  means applied, so an edit you could not make otherwise shows up as done,
+  which is the one thing they cannot check without re-reading the file. A
+  `--result` for an id that was never submitted is rejected, and `wait`
+  prints the rejection to stderr rather than swallowing it.
 - `{"event":"asks","ask_seq":A,"pending":[{"id","n","page","owner",...}]}` —
   a thread you own has a user message. Set `aseq = A` and handle each entry;
   the transcripts are in `$STATE/threads.json`. Two kinds arrive here, told
@@ -113,15 +133,41 @@ nothing you do to the files delays it. Both channels report `finished`,
   about an edit (see **Asking mid-round**), or a thread the watcher escalated
   because the user asked for a document change in it (see **Comment
   threads**). Both end in a file edit and a confirming `reply`.
-- `{"event":"finished","unanswered":[...]}` — the user is done. Both channels
-  report this, so the watcher stops itself; stop the background server if
-  still running, `rm -rf "$STATE"`, and give a short summary of what changed.
-  `unanswered` lists any thread still awaiting a reply when the review ended,
-  including your own unanswered `ask` cards. Those threads are lost: the
-  server exits moments later, so nothing can be posted to them. Name them in
-  your summary (`C4 on sub/detail.html went unanswered`) rather than letting
-  them disappear with `$STATE` — a question the user asked and never got an
-  answer to is the one thing they will notice afterwards.
+  A `withdrawn` list on the same event means the opposite: the user closed an
+  `ask` card (resolved or deleted it) without answering. `pending` can be
+  empty when that happens, which is why the entry names the `annotation` it
+  was blocking. The server has already recorded that item as `skipped`, so
+  nothing is holding the review open; your job is to mention it in your
+  summary, or to record a different result if you decide to act anyway, which
+  also drops it from the list.
+- `{"event":"finishing","outstanding":{...}}` — the user pressed Finish. The
+  review is closed to new input but not over: finish what is listed in
+  `outstanding` (`unapplied` annotations, `deferred` items waiting on an
+  answer, `threads` awaiting a reply), acking with results as usual. Add
+  `--finish-seen` to every later wait, so a loop that is blocked on an answer
+  waits quietly instead of being handed the same event on each relaunch. Tell
+  the user in chat what is holding the review open; they can override with
+  **End now** in the panel, which abandons the rest.
+- `{"event":"finish_ready"}` — nothing is outstanding. End the review:
+
+  ```bash
+  python3 "$SKILL_DIR/server.py" finalize --state "$STATE"
+  ```
+
+  Then handle the `finished` event that follows. Nothing else stops the
+  server, which is the point: a round you are still applying is never cut off
+  mid-edit.
+- `{"event":"finished","unanswered":[...],"abandoned":{...}}` — the review is
+  over. Both channels report this, so the watcher stops itself; call
+  `finalize` (a second call is harmless and is what shuts the server down if
+  the user ended with **End now**), `rm -rf "$STATE"`, and give a short
+  summary of what changed. `unanswered` lists any thread still awaiting a
+  reply, including your own unanswered `ask` cards. `abandoned` is present
+  only when the user used End now, and names the edits and threads they chose
+  to drop. Both are lost once the server exits, so name them in your summary
+  (`C4 on sub/detail.html went unanswered`) rather than letting them
+  disappear with `$STATE` — a question the user asked and never got an answer
+  to is the one thing they will notice afterwards.
 - `{"event":"timeout"}` — no activity on that channel for a while. Relaunch it;
   say something in chat only if the whole review has gone quiet.
 - `{"event":"server_gone"}` — the server process died (crash or idle timeout).
@@ -250,6 +296,14 @@ didn't happen. The rest of the round reloads normally. When the answer finally
 comes, apply it and clear the flag with `--resolve <id>` on the next wait (or
 `ack --round <round> --resolve <id>`).
 
+The user can also close the card without answering, by resolving or deleting
+it — often that *is* the answer ("never mind"). The server records the blocked
+annotation as `skipped` and wakes you with a `withdrawn` entry on the `asks`
+event, so the deferral cannot outlive the question. It has to work that way:
+deferrals count as outstanding, so one left behind by a card that no longer
+exists would hold the review in `finishing` forever, with nothing left on the
+page that could clear it.
+
 Annotation ids restart at `a1` each round, so deferrals are tracked as
 `<round>:<id>`. `--defer`/`--resolve` qualify a bare id with the `--round`
 you pass alongside them, which is the round it came from; to touch an older
@@ -270,9 +324,12 @@ waiting. Keep going until the `finished` event.
 Threads live in `$STATE/threads.json` (server-owned; read it anytime for
 context, but only write through the `reply` and `escalate` subcommands). Each thread is
 `{id, n, anchor, messages:[{who, text, at}]}` and persists across rounds and
-reloads until the user dismisses it in the overlay. Dismissed threads simply
-disappear — no action needed; if a `reply` fails with HTTP 404, the thread was
-dismissed while you were composing.
+reloads. The user closes one in two ways. **Resolve** keeps the transcript,
+sets `resolved`, and moves the card out of the margin into the panel's
+collapsible history, where it can be reopened; a resolved thread stops being
+pending, so nobody owes it a reply and it no longer holds up `finish`.
+**Delete** (✕, confirmed twice) removes it outright — no action needed; if a
+`reply` fails with HTTP 404, the thread was deleted while you were composing.
 
 Threads are answered by the watcher, not by you. Two things still come back to
 you, both as `asks` events on the rounds channel: replies to your own `ask`
@@ -349,12 +406,12 @@ commands.
 > - `{"event":"comments","seq":M,"pending":[{"id","n","page"}]}` — set
 >   `tseq = M` and answer every listed thread, skipping any you are already
 >   working on in this turn. Then loop. Everything in `pending` is yours: the
->   server excludes loop-owned threads from this channel, so you never have to
->   filter it. Answering several at once is safe — the server serializes
+>   server excludes loop-owned and resolved threads from this channel, so you
+>   never have to filter it. Answering several at once is safe — the server serializes
 >   writes to `threads.json`, so concurrent replies cannot clobber each other.
 > - `{"event":"timeout"}` — read `$STATE/threads.json` and answer any thread
->   whose last message is from the user and that has no `owner` field, then
->   loop. This sweep is what catches a thread you missed: the cursor only
+>   whose last message is from the user and that has neither an `owner` nor a
+>   `resolved` field, then loop. This sweep is what catches a thread you missed: the cursor only
 >   moves forward, so a thread left unanswered will not be announced again.
 > - `{"event":"finished","unanswered":[...]}` or `{"event":"server_gone"}` —
 >   the review is over. Post nothing further: the server is gone or going, so
@@ -374,8 +431,10 @@ commands.
 > ```
 >
 > Use the `--text=…` form: a reply that happens to start with `-` would
-> otherwise be parsed as a flag. A 404 means the user dismissed the thread
-> while you were composing — skip it, that is not an error.
+> otherwise be parsed as a flag. A 404 means the user deleted the thread while
+> you were composing — skip it, that is not an error. A thread the user
+> resolved simply stops appearing in `pending`; leave it alone, resolved means
+> they consider it closed.
 >
 > One exception: if the last user message asks for a change to the document,
 > post no reply. Hand the thread to the review loop instead, which will make
@@ -389,7 +448,7 @@ commands.
 > Edits are the review loop's job, not yours. An escalated thread stops
 > appearing in your `pending` lists, so you will not be asked about it again
 > unless the loop hands it back. A 404 here means the same thing it does on
-> `reply`: the thread was dismissed, so skip it.
+> `reply`: the thread was deleted, so skip it.
 >
 > If a `wait` call fails outright (non-zero exit, or output that isn't one
 > JSON line), treat it as transient: run it again with the same cursor. If it
@@ -403,6 +462,10 @@ commands.
 > are the review loop's — never reply to one, even if you see it in
 > `threads.json` during a sweep. The `pending` list already excludes them; the
 > rule matters only when you read `threads.json` yourself.
+
+One more thing to tell it, if your harness lets you add to the contract: after
+Finish the review waits on its replies, so a thread it leaves unanswered holds
+the whole review open until the user gives up and ends it.
 
 Two operational notes for your side. The watcher is meant to run until the
 review ends, so treat its background task completing before you see `finished`
@@ -422,7 +485,19 @@ slow down, and respawn it (again from `tseq = 0`) if it degrades.
   submissions and thread posts require a per-session token carried in the
   page URL, so other local processes and web pages can't forge feedback.
 - Submitted-but-unapplied items stay visible in a collapsible "In progress"
-  section of the panel until your ack marks their round applied.
+  section of the panel until your ack marks their round applied. Items you
+  reported as anything but `applied` stay there afterwards, showing the status
+  and your message, so a failed edit is never silently counted as done.
+- The review has three states: `active`, `finishing` (Finish pressed; tools
+  and Submit are disabled in the overlay, replies still work), and `finished`.
+  Only `finalize` and the user's **End now** reach the last one, and the
+  server exits shortly after — never on Finish, which used to end the review
+  and kill the process a second later regardless of what was still in flight.
+  If you die without calling `finalize`, the server exits on its own two
+  minutes after `finished`.
+- The overlay polls once a second, and shows a persistent banner if that poll
+  fails three times running. A user whose server has died sees it rather than
+  a page that looks fine and delivers nothing.
 - Threads carry an `owner` field that decides which channel announces them:
   absent for the user's own comments (the watcher's), `"loop"` for `ask` cards
   and escalations (yours). The two channels count user messages separately —

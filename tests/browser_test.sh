@@ -125,5 +125,22 @@ echo "$OUT" | grep -q "SHIFT1 boxes=1" || { echo "FAIL  shift1 should anchor the
 echo "$OUT" | grep -q "SHIFT2 boxes=0 card=true lost=true" || { echo "FAIL  shift2 card should read as unanchored, not follow the selector to Charlie"; FAILED=1; }
 teardown
 
+# ---------- suite 4: finishing lifecycle, resolve/reopen, ready beacon ----------
+DOCS="$(mktemp -d)"
+printf '<html><body><h1>t</h1><a href="finish.html">f</a></body></html>\n' > "$DOCS/index.html"
+cp "$ROOT/tests/browser/finish.html" "$DOCS/finish.html"
+serve "$DOCS"
+chrome_bg "$BASE/finish.html?t=$TOKEN"
+sleep 16
+OUT="$(reports "$STATE" FINISH; reports "$STATE" ENDED)"
+echo "$OUT"
+echo "$OUT" | grep -q "FINISH ready=true" || { echo "FAIL  overlay never sent the ready beacon"; FAILED=1; }
+echo "$OUT" | grep -q "card=1 afterResolve=0 head=true" || { echo "FAIL  resolve should move the card into the resolved section"; FAILED=1; }
+echo "$OUT" | grep -q "afterReopen=1" || { echo "FAIL  reopen should put the card back in the margin"; FAILED=1; }
+echo "$OUT" | grep -q "finishing=true toolsOff=true submitOff=true" || { echo "FAIL  Finish should open the finishing phase and close the tools"; FAILED=1; }
+echo "$OUT" | grep -q "status=finishing" || { echo "FAIL  Finish must not end the review outright"; FAILED=1; }
+echo "$OUT" | grep -q "ENDED true" || { echo "FAIL  End now should report the abandoned work"; FAILED=1; }
+teardown
+
 [ "$FAILED" -eq 0 ] && echo "browser tests: OK" || echo "browser tests: FAILED"
 exit "$FAILED"

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html><head><title>finish</title></head><body>
+<!-- Finishing lifecycle, resolve/reopen, and the ready beacon, driven in one
+     page load. The load-bearing check is that Finish no longer kills the
+     server: every report below is posted AFTER Finish, so if the old 1s
+     shutdown were still there the orchestrator would find nothing at all. -->
+<h2>Alpha section</h2>
+<p id="p1">Some prose to comment on.</p>
+<script>
+function tok() {
+  return new URLSearchParams(location.search).get("t") || sessionStorage.getItem("hrToken");
+}
+function post(path, body) {
+  return fetch("/__review__/" + path, { method: "POST",
+    headers: { "Content-Type": "application/json", "X-Review-Token": tok() },
+    body: JSON.stringify(body) });
+}
+function report(txt) {
+  return post("thread", { anchor: { page: "finish.html", type: "element", tag: "b" },
+                          text: txt });
+}
+function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+function cards() { return document.querySelectorAll("#hr-comments .hr-th").length; }
+
+window.addEventListener("load", function () {
+  (async function () {
+    await wait(1200);
+    var out = [];
+
+    // the overlay called home on its own
+    var st = await (await fetch("/__review__/status")).json();
+    out.push("ready=" + (st.ready > 0));
+
+    // a thread to resolve, then reopen
+    await post("thread", { anchor: { page: "finish.html", type: "element",
+                                     tag: "p", selector: "body > p",
+                                     snippet: "<p id=\"p1\">Some prose" },
+                           text: "why this paragraph?" });
+    await wait(1600);
+    out.push("card=" + cards());
+    document.querySelector("#hr-comments .hr-th-resolve").click();
+    await wait(1600);
+    out.push("afterResolve=" + cards() +
+             " head=" + /Resolved \(1\)/.test(
+               (document.getElementById("hr-res-head") || {}).textContent || ""));
+    document.getElementById("hr-res-head").click();
+    await wait(300);
+    document.querySelector("#hr-res-list .hr-reopen").click();
+    await wait(1600);
+    out.push("afterReopen=" + cards());
+
+    // Finish opens the finishing phase; it must not end the review
+    document.getElementById("hr-finish").click();
+    await wait(1800);
+    var fin = document.getElementById("hr-finishing");
+    out.push("finishing=" + (fin && fin.style.display !== "none") +
+             " toolsOff=" + document.querySelector("#hr-toolbar .hr-delete").disabled +
+             " submitOff=" + document.getElementById("hr-submit").disabled);
+    var st2 = await (await fetch("/__review__/status")).json();
+    out.push("status=" + st2.status);
+
+    // posting after Finish proves the server is still there
+    await report("FINISH " + out.join(" "));
+
+    // End now: first click arms, second confirms
+    await wait(600);
+    document.getElementById("hr-end").click();
+    await wait(400);
+    document.getElementById("hr-end").click();
+    await wait(1500);
+    var done = (document.getElementById("hr-empty") || {}).textContent || "";
+    // the server is going, so this last line may or may not land; the
+    // orchestrator only requires the FINISH line above
+    report("ENDED " + /left unfinished/.test(done));
+  })();
+});
+</script>
+</body></html>

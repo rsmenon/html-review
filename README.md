@@ -26,11 +26,19 @@ The page opens at `http://localhost:8765` with a floating toolbar:
   reloads once when the whole round has been applied.
 - **Comment** — start a discussion thread on selected content. Threads show as
   cards in the right margin; the agent replies in-thread within seconds, with
-  no file change involved.
+  no file change involved. **Resolve** closes one and keeps it in the panel's
+  history, where it can be reopened; ✕ deletes it for good.
 - **Browse** (or Escape) — interact with the page normally (links, tabs).
 - Links to other `.html` files in the same folder keep the overlay — a review
   (and a single round) can span a multi-page document.
-- **Finish** — end the review.
+- **Finish** — close the review to new input. Edits already submitted still get
+  applied and open threads can still be answered; the review ends by itself
+  once nothing is outstanding. **End now** ends it immediately and tells the
+  agent exactly what was abandoned.
+
+Every submitted item gets an outcome — applied, deferred, failed, skipped, or
+reverted — shown in the panel, so an edit the agent could not make does not
+quietly read as done.
 
 Requires `python3` and a browser; no dependencies. The server is
 localhost-only. Edits are made in place; the server snapshots each referenced
@@ -46,4 +54,5 @@ BROWSER=1 tests/run.sh    # also run headless-Chrome integration tests
 No test dependencies beyond `python3`, `node`, and (optionally) Chrome. The
 browser fixtures drive the overlay themselves and report through comment
 threads; they cover anchor capture, exact source offsets, the in-progress
-panel lifecycle, and duplicate re-anchoring across reloads.
+panel lifecycle, duplicate re-anchoring across reloads, and the finishing /
+resolve / reopen flows.

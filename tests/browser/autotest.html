@@ -24,8 +24,10 @@
   window.addEventListener("load", function () { setTimeout(step1, 300); });
   function step1() {
     log("overlay built on sibling page", !!document.getElementById("hr-toolbar"));
-    log("page var", window.__hrPage === "autotest.html", window.__hrPage);
-    log("target var", window.__hrTarget === "index.html", window.__hrTarget);
+    // config travels on the overlay's script tag, not an inline <script>
+    var cfg = document.querySelector("script[data-hr-page]").dataset;
+    log("page var", cfg.hrPage === "autotest.html", cfg.hrPage);
+    log("target var", cfg.hrTarget === "index.html", cfg.hrTarget);
     // text-anchored delete on a selection, element-anchored delete on a click
     document.querySelector("#hr-toolbar .hr-delete").click();
     var tn = document.getElementById("tgt").firstChild;
