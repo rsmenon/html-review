@@ -12,26 +12,38 @@ Subcommands:
         Run the server (call this in the background from the skill).
   url   --state DIR [--timeout S]
         Block until the server is up, then print its URL.
-  wait  --state DIR --since N [--threads-since M] [--ack N] [--timeout S]
-        [--events all|rounds|comments]
+  wait  --state DIR --since N [--threads-since M] [--asks-since A] [--ack N]
+        [--timeout S] [--events all|rounds|comments]
         Block until the next event; print one JSON line. --events narrows
-        which classes of event this waiter answers to, so the agent can run
-        one waiter per channel: comment threads never touch a file and are
-        not sequenced against a round, but a single waiter is deaf to them
-        for the whole span between receiving a round and acking it. `rounds`
-        and `comments` both still report finished/server_gone/timeout, so
-        either loop can shut itself down. --ack marks rounds
-        <= N as applied first (pass your round cursor after saving a round's
-        edits), folding the acknowledgement into the wait relaunch so it
-        costs no extra agent step. The ack also releases the browser's held
-        reload — the page refreshes once per applied round, not on every
-        save. Events:
+        which classes of event this waiter answers to, so the two readers can
+        each run their own: the review loop takes `rounds` (edits, plus
+        answers to its own questions) and a watcher sub-agent takes
+        `comments`. They are split because comment threads never touch a file
+        and are not sequenced against a round, while a single waiter is deaf
+        for the whole span between receiving a round and acking it — and the
+        watcher, being a separate agent, wakes on its own tool return rather
+        than at the review loop's turn boundaries. Both channels still report
+        finished/server_gone/timeout, so either loop can shut itself down.
+        --ack marks rounds <= N as applied first (pass your round cursor after
+        saving a round's edits), folding the acknowledgement into the wait
+        relaunch so it costs no extra agent step. The ack also releases the
+        browser's held reload — the page refreshes once per applied round, not
+        on every save. Events:
         {"event":"submitted","round":N,"annotations":[...]} — a batch of edits
           (rounds submitted since N are merged, oldest first);
+        {"event":"asks","ask_seq":A,"pending":[...]} — a loop-owned thread has
+          a user message (ask_seq > A): either an answer to an `ask` card or a
+          thread the watcher escalated. `rounds` only;
         {"event":"comments","seq":M,"pending":[...],"live_threads":K} —
           comment threads are waiting on a reply (seq > M); `pending` names
-          them as {id, n, page} stubs, not transcripts;
-        {"event":"finished"}, {"event":"timeout"}, or {"event":"server_gone"}.
+          them as {id, n, page} stubs, not transcripts. Loop-owned threads are
+          never listed here, and the event is withheld until at least one
+          thread this channel owns is pending. `comments` only;
+        {"event":"finished","unanswered":[...]} — the user ended the review;
+          `unanswered` lists any thread still awaiting a reply, as the same
+          stubs, because the server exits moments later and those threads can
+          no longer be answered. Both channels report it, with the same list;
+        {"event":"timeout"} or {"event":"server_gone"}.
   reply --state DIR --thread ID --text TEXT
         Post an agent reply into a comment thread. The overlay picks it up
         within about a second; no file save or reload is involved.
@@ -45,6 +57,16 @@ Subcommands:
         question asked only in the terminal can sit unseen indefinitely.
         Ids restart each round: without --round the newest round holding
         that id wins.
+  escalate --state DIR --thread ID [--text TEXT] [--release]
+        Hand a comment thread to the review loop. The watcher answers threads
+        but never edits, so a thread whose last message asks for a document
+        change is marked owner="loop" and surfaces on the rounds channel as an
+        `asks` event. --text records why, for the loop to read alongside the
+        transcript. Every file change in a review therefore still originates
+        in the loop, keeping snapshots and round sequencing intact.
+        --release is the inverse, for the loop to call once the edit is done:
+        it clears the flag so a thread that goes back to being discussion goes
+        back to the watcher. `ask` cards cannot be released.
   revert --state DIR --round N
         Restore every file referenced by round N from the snapshots the
         server took at submission time (i.e. each file as it was before
@@ -111,7 +133,13 @@ def threads_path(d):
     return os.path.join(d, "threads.json")
 
 
-EMPTY_THREADS = {"seq": 0, "rev": 0, "counter": 0, "threads": []}
+# `seq` counts user messages on threads the comment watcher owns; `ask_seq`
+# counts them on threads owned by the review loop (its own `ask` cards and
+# anything the watcher escalated). Two counters, because the two channels have
+# different readers: without them the loop's rounds waiter would wake on every
+# ordinary comment and the watcher would wake on every answer to a question it
+# must not touch.
+EMPTY_THREADS = {"seq": 0, "ask_seq": 0, "rev": 0, "counter": 0, "threads": []}
 
 
 def read_json(path, default=None):
@@ -427,6 +455,46 @@ def cmd_serve(args):
                     write_json(threads_path(state_dir), th)
                 return self._send(200, json.dumps({"ok": True, "id": t["id"]}),
                                   "application/json")
+            if path == PREFIX + "escalate":
+                # The watcher hands a thread back to the review loop: the user
+                # asked for a document change, and only the loop edits files.
+                # Same owner flag `ask` sets, so both directions of loop-bound
+                # traffic travel one channel.
+                try:
+                    payload = json.loads(raw or b"{}")
+                except json.JSONDecodeError:
+                    return self._send(400, json.dumps({"ok": False}), "application/json")
+                tid = payload.get("id")
+                text = (payload.get("text") or "").strip()
+                with LOCK:
+                    th = read_json(threads_path(state_dir), dict(EMPTY_THREADS))
+                    t = next((x for x in th["threads"] if x["id"] == tid), None)
+                    if t is None:
+                        return self._send(404, json.dumps({"ok": False}),
+                                          "application/json")
+                    if payload.get("release"):
+                        # Ownership is reversible: once the loop has made the
+                        # edit, a thread that drifts back to discussion belongs
+                        # to the watcher again. `ask` cards are not released —
+                        # they are the loop's by construction.
+                        if t.get("annotation"):
+                            return self._send(400, json.dumps(
+                                {"ok": False, "error": "ask thread"}),
+                                "application/json")
+                        t.pop("owner", None)
+                        t.pop("escalation", None)
+                    else:
+                        t["owner"] = "loop"
+                        if text:
+                            t["escalation"] = text
+                        # Bump unconditionally: the loop has to be told the
+                        # thread exists even though the user's message that
+                        # made it pending predates the flag.
+                        th["ask_seq"] = int(th.get("ask_seq", 0)) + 1
+                    th["rev"] = int(th.get("rev", 0)) + 1
+                    write_json(threads_path(state_dir), th)
+                return self._send(200, json.dumps({"ok": True, "id": tid}),
+                                  "application/json")
             if path in (PREFIX + "thread", PREFIX + "thread/dismiss", PREFIX + "reply"):
                 try:
                     payload = json.loads(raw or b"{}")
@@ -462,7 +530,13 @@ def cmd_serve(args):
                         who = "agent" if path == PREFIX + "reply" else "user"
                         t["messages"].append({"who": who, "text": text, "at": now})
                         if who == "user":
-                            th["seq"] = int(th.get("seq", 0)) + 1
+                            # Route by owner: a reply to a loop-owned thread is
+                            # an instruction about an edit, so it must reach the
+                            # review loop, not the watcher.
+                            if t.get("owner") == "loop":
+                                th["ask_seq"] = int(th.get("ask_seq", 0)) + 1
+                            else:
+                                th["seq"] = int(th.get("seq", 0)) + 1
                     th["rev"] = int(th.get("rev", 0)) + 1
                     write_json(tp, th)
                 return self._send(200, json.dumps({"ok": True, "id": tid}),
@@ -553,19 +627,45 @@ def cmd_wait(args):
                                               "annotations": r.get("annotations", [])}
                                              for r in rounds]}))
                 return
+            # Answers to the loop's own questions ride the rounds channel:
+            # they are instructions about an edit, and the loop is already
+            # waiting here while it applies a round. Before `finished`, so a
+            # blocked annotation can still be unblocked at the last moment.
+            if want_rounds:
+                th = read_json(threads_path(state_dir))
+                if th and int(th.get("ask_seq", 0)) > args.asks_since:
+                    print(json.dumps(
+                        {"event": "asks", "ask_seq": th["ask_seq"],
+                         "pending": [p for p in pending_threads(th)
+                                     if p.get("owner")]}))
+                    return
             if st.get("status") == "finished":
-                print(json.dumps({"event": "finished"}))
+                # Threads still awaiting a reply are lost at this point: the
+                # server exits about a second from now, and posting a reply
+                # needs it alive. Delivering them as work would be a promise
+                # the shutdown can't keep, so name them instead and let the
+                # review loop say what went unanswered in its closing summary.
+                th = read_json(threads_path(state_dir))
+                print(json.dumps({"event": "finished",
+                                  "unanswered": pending_threads(th) if th else []}))
                 return
         th = read_json(threads_path(state_dir)) if want_comments else None
         if th and int(th.get("seq", 0)) > args.threads_since:
-            # Stubs, not transcripts. Threads are answered in a sub-agent that
-            # reads threads.json itself; emitting every message here would put
-            # the whole discussion history into the review loop's context on
-            # each new comment, which is exactly what delegating avoids.
-            print(json.dumps({"event": "comments", "seq": th["seq"],
-                              "pending": pending_threads(th),
-                              "live_threads": len(th.get("threads", []))}))
-            return
+            # Stubs, not transcripts. Threads are answered by a watcher
+            # sub-agent that reads threads.json itself; emitting every message
+            # here would put the whole discussion history into the reader's
+            # context on each new comment, which is what delegating avoids.
+            pend = [p for p in pending_threads(th) if not p.get("owner")]
+            # Hold the event until there is work this channel owns. `seq` and
+            # `ask_seq` move independently, but a thread can be escalated after
+            # its message bumped `seq`, leaving a cursor gap with nothing to
+            # answer; waking the watcher for a loop-owned thread would only
+            # teach it to skip.
+            if pend:
+                print(json.dumps({"event": "comments", "seq": th["seq"],
+                                  "pending": pend,
+                                  "live_threads": len(th.get("threads", []))}))
+                return
         pid = (read_json(server_path(state_dir)) or {}).get("pid")
         if pid and not process_alive(pid):
             print(json.dumps({"event": "server_gone"}))
@@ -577,7 +677,11 @@ def cmd_wait(args):
 
 
 def pending_threads(th):
-    """Threads whose last message is from the user, i.e. awaiting a reply."""
+    """Threads whose last message is from the user, i.e. awaiting a reply.
+
+    Callers split the result on `owner`: loop-owned threads belong to the
+    review loop's rounds channel, the rest to the watcher's comments channel.
+    """
     out = []
     for t in th.get("threads", []):
         msgs = t.get("messages") or []
@@ -626,6 +730,17 @@ def cmd_ask(args):
         sys.exit(f"ask failed: HTTP {e.code} (unknown annotation id?)")
     except (urllib.error.URLError, OSError) as e:
         sys.exit(f"ask failed: {e}")
+
+
+def cmd_escalate(args):
+    try:
+        print(http_post(os.path.abspath(args.state), "escalate",
+                        {"id": args.thread, "text": args.text,
+                         "release": args.release}))
+    except urllib.error.HTTPError as e:
+        sys.exit(f"escalate failed: HTTP {e.code} (thread dismissed?)")
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"escalate failed: {e}")
 
 
 def cmd_ack(args):
@@ -685,6 +800,7 @@ def main():
     w.add_argument("--state", required=True)
     w.add_argument("--since", type=int, default=0)
     w.add_argument("--threads-since", type=int, default=0)
+    w.add_argument("--asks-since", type=int, default=0)
     w.add_argument("--ack", type=int, default=0)
     w.add_argument("--timeout", type=int, default=1800)
     w.add_argument("--events", choices=("all", "rounds", "comments"),
@@ -705,6 +821,13 @@ def main():
     k.add_argument("--round", type=int, default=0)
     k.add_argument("--text", required=True)
     k.set_defaults(func=cmd_ask)
+
+    e = sub.add_parser("escalate")
+    e.add_argument("--state", required=True)
+    e.add_argument("--thread", required=True)
+    e.add_argument("--text", default="")
+    e.add_argument("--release", action="store_true")
+    e.set_defaults(func=cmd_escalate)
 
     a = sub.add_parser("ack")
     a.add_argument("--state", required=True)

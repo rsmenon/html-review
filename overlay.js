@@ -532,6 +532,15 @@
           if (pageOf(t.anchor) === PAGE) {
             t._t = resolveEl(t.anchor);
             t._r = findTextRange(t.anchor);
+            // Same trap the pending annotations guard against: after a
+            // structural edit, :nth-of-type can resolve to a different element
+            // of the same tag. A card silently parked beside the wrong content
+            // is worse than one with no leader line, because the discussion in
+            // it then reads as being about that content.
+            if (t.anchor && t.anchor.type === "element" && t._t &&
+                !validSnippet(t._t, t.anchor)) {
+              t._t = null;
+            }
           }
           return t;
         });
@@ -606,6 +615,13 @@
     var last = (t.messages || [])[(t.messages || []).length - 1];
     if (last && last.who === "user") {
       body.appendChild(el("div", { class: "hr-th-wait" }, "awaiting reply…"));
+    }
+    // A card with nothing to point at floats in the margin with no leader
+    // line; say so, or it reads as pointing at whatever it happens to sit
+    // beside.
+    if (!t._t && !t._r) {
+      body.appendChild(el("div", { class: "hr-th-lost" },
+        "anchor lost — the marked content changed"));
     }
     card.appendChild(body);
     var act = el("div", { class: "hr-th-a" });

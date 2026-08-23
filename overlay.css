@@ -443,6 +443,7 @@ body.hr-annotating { cursor: crosshair; }
 .hr-th-t { flex: 1; min-width: 0; word-break: break-word; }
 
 .hr-th-wait { font-size: 9px; font-style: italic; color: #a8aeb5; }
+.hr-th-lost { font-size: 9px; font-style: italic; color: #c2410c; }
 
 .hr-th-a { display: flex; justify-content: flex-end; }
 .hr-th .hr-th-reply {
@@ -539,6 +540,7 @@ body.hr-dark .hr-th-m { color: #c8cdd3; }
 body.hr-dark .hr-th-w.w-user { color: #a78bfa; }
 body.hr-dark .hr-th-w.w-agent { color: #9aa3ad; }
 body.hr-dark .hr-th-wait { color: #6e7681; }
+body.hr-dark .hr-th-lost { color: #fb923c; }
 body.hr-dark .hr-th .hr-th-reply { color: #a78bfa; }
 body.hr-dark .hr-th .hr-th-reply:hover { background: rgba(167, 139, 250, .12); }
 

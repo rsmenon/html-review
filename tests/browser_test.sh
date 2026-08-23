@@ -104,5 +104,26 @@ echo "$OUT" | grep -q "GEN2 start=$EXPECT2 lost=false markers=1" || { echo "FAIL
 echo "$OUT" | grep -q "GEN3 .*lost=true markers=0" || { echo "FAIL  gen3 should read as lost, not silently re-anchor"; FAILED=1; }
 teardown
 
+# ---------- suite 3: thread cards must not follow a shifted selector ----------
+DOCS="$(mktemp -d)"
+printf '<html><body><h1>t</h1><a href="shift.html">s</a></body></html>\n' > "$DOCS/index.html"
+cp "$ROOT/tests/browser/shift.html" "$DOCS/shift.html"
+serve "$DOCS"
+chrome_bg "$BASE/shift.html?t=$TOKEN"
+sleep 8
+# delete the first heading -> :nth-of-type(2) now matches "Charlie section"
+python3 - "$DOCS/shift.html" <<'EOF'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+open(p, "w").write(t.replace("<h2>Alpha section</h2>\n", "", 1))
+EOF
+sleep 8
+OUT="$(reports "$STATE" SHIFT)"
+echo "$OUT"
+echo "$OUT" | grep -q "SHIFT1 boxes=1" || { echo "FAIL  shift1 should anchor the card to Bravo"; FAILED=1; }
+echo "$OUT" | grep -q "SHIFT2 boxes=0 card=true lost=true" || { echo "FAIL  shift2 card should read as unanchored, not follow the selector to Charlie"; FAILED=1; }
+teardown
+
 [ "$FAILED" -eq 0 ] && echo "browser tests: OK" || echo "browser tests: FAILED"
 exit "$FAILED"

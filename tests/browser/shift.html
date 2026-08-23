@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html><head><title>shift</title></head><body>
+<!-- Thread-card re-anchoring test, driven across a reload by the orchestrator:
+     gen 1 opens a thread anchored to the MIDDLE of three same-tag headings,
+     with the positional selector the overlay itself would capture. The
+     orchestrator then deletes the FIRST heading, so :nth-of-type(2) resolves
+     to what used to be the third. Gen 2 must report the card as unanchored,
+     never silently parked beside the wrong heading. Results go out via
+     threads. -->
+<h2>Alpha section</h2>
+<h2>Bravo section</h2>
+<h2>Charlie section</h2>
+<script>
+var gen = parseInt(sessionStorage.getItem("g7") || "0", 10) + 1;
+sessionStorage.setItem("g7", String(gen));
+function tok() {
+  return new URLSearchParams(location.search).get("t") || sessionStorage.getItem("hrToken");
+}
+function post(body) {
+  return fetch("/__review__/thread", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-Review-Token": tok() },
+    body: JSON.stringify(body) });
+}
+function report(txt) {
+  // anchorless: these cards must not be confused with the one under test
+  post({ anchor: { page: "shift.html", type: "element", tag: "p" }, text: txt });
+}
+window.addEventListener("load", function () {
+  setTimeout(function () {
+    if (gen === 1) {
+      // the anchor the overlay stamps for a comment on the second heading
+      post({ anchor: { page: "shift.html", type: "element", tag: "h2",
+                       selector: "body > h2:nth-of-type(2)",
+                       snippet: "<h2>Bravo section</h2>" },
+             text: "why this heading?" }).then(function () {
+        setTimeout(function () {
+          report("SHIFT1 boxes=" +
+                 document.querySelectorAll("#hr-markers .hr-box.k-comment").length);
+        }, 1500);
+      });
+    } else {
+      setTimeout(function () {
+        var card = null;
+        document.querySelectorAll(".hr-th").forEach(function (c) {
+          var q = c.querySelector(".hr-th-q");
+          if (q && q.textContent.indexOf("Bravo") !== -1) card = c;
+        });
+        report("SHIFT2 boxes=" +
+               document.querySelectorAll("#hr-markers .hr-box.k-comment").length +
+               " card=" + !!card +
+               " lost=" + !!(card && card.querySelector(".hr-th-lost")));
+      }, 1800);
+    }
+  }, 400);
+});
+</script>
+</body></html>

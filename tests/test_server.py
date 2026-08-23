@@ -302,6 +302,23 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("threads", d)
         self.assertNotIn("question", out.stdout)
 
+    def test_an_unanswered_thread_is_not_reannounced(self):
+        # the cursor only moves forward, so a thread the watcher failed to
+        # answer goes quiet — which is why its timeout sweep re-reads
+        # threads.json instead of trusting the event stream
+        self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "beta"}, "text": "q"})
+        d = json.loads(self.rv.cli("wait", "--events", "comments",
+                                   "--threads-since", "0",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["seq"], 1)
+        d = json.loads(self.rv.cli("wait", "--events", "comments",
+                                   "--threads-since", "1",
+                                   "--timeout", "1").stdout)
+        self.assertEqual(d["event"], "timeout")
+        self.assertEqual(
+            [t["id"] for t in self.rv.threads_json()["threads"]], ["t1"])
+
     def test_comments_channel_ignores_a_pending_round(self):
         # the gap this closes: a waiter that also answers to rounds is deaf to
         # comments for the whole span between receiving a round and acking it
@@ -332,6 +349,49 @@ class ServerTest(unittest.TestCase):
                                    "--timeout", "1").stdout)
         self.assertEqual(d["event"], "timeout")
 
+    def test_finished_names_threads_left_unanswered(self):
+        # a comment posted in the moment before Finish can never be answered:
+        # the server exits seconds later and `reply` needs it alive. Report it
+        # rather than dropping it silently, so the loop can say what was lost.
+        answered = json.loads(self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "alpha"},
+            "text": "q1"})[1])["id"]
+        self.rv.cli("reply", "--thread", answered, "--text=answered")
+        self.rv.post("/__review__/thread", {
+            "anchor": {"page": "sub/deep.html", "quote": "beta"},
+            "text": "last-second question"})
+        self.rv.post("/__review__/finish", {})
+        for events in ("comments", "rounds"):
+            d = json.loads(self.rv.cli("wait", "--events", events, "--since",
+                                       "0", "--threads-since", "0",
+                                       "--timeout", "3").stdout)
+            self.assertEqual(d["event"], "finished", events)
+            self.assertEqual([p["id"] for p in d["unanswered"]], ["t2"], events)
+            self.assertEqual(d["unanswered"][0]["page"], "sub/deep.html")
+
+    def test_finished_reports_no_unanswered_when_all_replied(self):
+        tid = json.loads(self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "alpha"},
+            "text": "q"})[1])["id"]
+        self.rv.cli("reply", "--thread", tid, "--text=answered")
+        self.rv.post("/__review__/finish", {})
+        d = json.loads(self.rv.cli("wait", "--events", "comments",
+                                   "--threads-since", "0",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["unanswered"], [])
+
+    def test_finished_counts_a_loop_owned_thread_as_unanswered(self):
+        # an ask card the user never answered is lost the same way
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.cli("ask", "--annotation", "a1", "--text=which reading?")
+        self.rv.post("/__review__/thread", {"id": "t1", "text": "option 2"})
+        self.rv.post("/__review__/finish", {})
+        d = json.loads(self.rv.cli("wait", "--events", "rounds", "--since", "1",
+                                   "--asks-since", "1",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "finished")
+        self.assertEqual(d["unanswered"][0]["owner"], "loop")
+
     def test_comments_channel_still_reports_finished(self):
         # so the comments loop can shut itself down instead of hanging until
         # the server exits and it sees server_gone
@@ -361,15 +421,121 @@ class ServerTest(unittest.TestCase):
         out = self.rv.cli("ask", "--annotation", "nope", "--text=hello")
         self.assertNotEqual(out.returncode, 0)
 
-    def test_loop_owned_thread_is_flagged_in_pending(self):
+    def test_ask_reply_reaches_the_loop_on_the_rounds_channel(self):
+        # the loop owns `ask` cards, and it is waiting on `rounds` while a
+        # round is in flight — that is where the answer has to arrive
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.cli("ask", "--annotation", "a1", "--text=which reading?")
+        self.rv.post("/__review__/thread", {"id": "t1", "text": "option 2"})
+        d = json.loads(self.rv.cli("wait", "--events", "rounds", "--since", "1",
+                                   "--asks-since", "0",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "asks")
+        self.assertEqual(d["ask_seq"], 1)
+        self.assertEqual(d["pending"][0]["owner"], "loop")
+        self.assertEqual(d["pending"][0]["annotation"], "1:a1")
+        # transcripts stay in threads.json here too
+        self.assertNotIn("option 2", self.rv.cli(
+            "wait", "--events", "rounds", "--since", "1", "--asks-since", "0",
+            "--timeout", "3").stdout)
+
+    def test_ask_reply_does_not_wake_the_comments_channel(self):
+        # the watcher must not answer a question the loop asked: its reply
+        # would be an instruction about an edit, which the watcher cannot make
         self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
         self.rv.cli("ask", "--annotation", "a1", "--text=which reading?")
         self.rv.post("/__review__/thread", {"id": "t1", "text": "option 2"})
         d = json.loads(self.rv.cli("wait", "--events", "comments",
                                    "--threads-since", "0",
+                                   "--timeout", "1").stdout)
+        self.assertEqual(d["event"], "timeout")
+        th = self.rv.threads_json()
+        self.assertEqual(th["ask_seq"], 1)
+        self.assertEqual(th["seq"], 0)  # counters move independently
+
+    def test_ask_reply_is_delivered_before_finished(self):
+        # answering the card and immediately clicking Finish must still
+        # unblock the deferred annotation
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.cli("ask", "--annotation", "a1", "--text=which reading?")
+        self.rv.post("/__review__/thread", {"id": "t1", "text": "option 2"})
+        self.rv.post("/__review__/finish", {})
+        d = json.loads(self.rv.cli("wait", "--events", "rounds", "--since", "1",
+                                   "--asks-since", "0",
                                    "--timeout", "3").stdout)
-        self.assertEqual(d["pending"][0]["owner"], "loop")
-        self.assertEqual(d["pending"][0]["annotation"], "1:a1")
+        self.assertEqual(d["event"], "asks")
+        d = json.loads(self.rv.cli("wait", "--events", "rounds", "--since", "1",
+                                   "--asks-since", "1",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "finished")
+
+    # ---------- escalate ----------
+
+    def test_escalate_moves_a_thread_from_the_watcher_to_the_loop(self):
+        tid = json.loads(self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "beta"},
+            "text": "drop this paragraph"})[1])["id"]
+        # before: the watcher's channel owns it
+        d = json.loads(self.rv.cli("wait", "--events", "comments",
+                                   "--threads-since", "0",
+                                   "--timeout", "3").stdout)
+        self.assertEqual([p["id"] for p in d["pending"]], [tid])
+        self.assertNotIn("owner", d["pending"][0])
+
+        out = self.rv.cli("escalate", "--thread", tid,
+                          "--text=asks for a document change")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        t = self.rv.threads_json()["threads"][0]
+        self.assertEqual(t["owner"], "loop")
+        self.assertEqual(t["escalation"], "asks for a document change")
+
+        # after: it surfaces on the loop's channel and leaves the watcher's,
+        # even though the user message that bumped seq predates the flag
+        d = json.loads(self.rv.cli("wait", "--events", "rounds", "--since", "0",
+                                   "--asks-since", "0",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "asks")
+        self.assertEqual([p["id"] for p in d["pending"]], [tid])
+        d = json.loads(self.rv.cli("wait", "--events", "comments",
+                                   "--threads-since", "0",
+                                   "--timeout", "1").stdout)
+        self.assertEqual(d["event"], "timeout")
+
+    def test_escalate_rejects_unknown_thread(self):
+        out = self.rv.cli("escalate", "--thread", "t99", "--text=nope")
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_release_hands_a_thread_back_to_the_watcher(self):
+        tid = json.loads(self.rv.post("/__review__/thread", {
+            "anchor": {"page": "index.html", "quote": "beta"},
+            "text": "drop this paragraph"})[1])["id"]
+        self.rv.cli("escalate", "--thread", tid, "--text=wants an edit")
+        self.rv.cli("reply", "--thread", tid, "--text=done, removed it")
+        out = self.rv.cli("escalate", "--thread", tid, "--release")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        t = self.rv.threads_json()["threads"][0]
+        self.assertNotIn("owner", t)
+        self.assertNotIn("escalation", t)
+        # the next user message goes to the watcher, not the loop
+        self.rv.post("/__review__/thread", {"id": tid, "text": "why though?"})
+        d = json.loads(self.rv.cli("wait", "--events", "comments",
+                                   "--threads-since", "1",
+                                   "--timeout", "3").stdout)
+        self.assertEqual(d["event"], "comments")
+        self.assertEqual([p["id"] for p in d["pending"]], [tid])
+        d = json.loads(self.rv.cli("wait", "--events", "rounds", "--since", "0",
+                                   "--asks-since", "1",
+                                   "--timeout", "1").stdout)
+        self.assertEqual(d["event"], "timeout")
+
+    def test_ask_card_cannot_be_released(self):
+        # an ask card is the loop's by construction; handing it to the watcher
+        # would invite a reply the watcher has no way to act on
+        self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}}])
+        self.rv.cli("ask", "--annotation", "a1", "--text=which reading?")
+        out = self.rv.cli("escalate", "--thread", "t1", "--release")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(self.rv.threads_json()["threads"][0]["owner"], "loop")
 
     def test_deferred_item_is_neither_completed_nor_in_progress(self):
         self.rv.submit([{"id": "a1", "anchor": {"page": "index.html"}},

@@ -24,9 +24,9 @@ too: one review (and one round) can span several pages, and each annotation
 names the page it was made on. Separately, the user can start **comment threads** (the
 Comment tool) on selected text or elements — those are discussion, not edits.
 Threads render as cards in the page's right margin, tied to the anchored
-content by a thin leader line; a read-only sub-agent answers each thread and
-the card updates live, with no file change involved. The loop ends when the
-user clicks **Finish**.
+content by a thin leader line; a long-lived read-only **watcher** sub-agent
+answers them and the cards update live, with no file change involved. The loop
+ends when the user clicks **Finish**.
 
 ## Inputs
 
@@ -63,27 +63,32 @@ at `$URL`: edit tools (Custom / Replace / Delete / Insert) mark changes that are
 batched with **Submit**, the Comment tool starts a live discussion thread shown
 as a margin card beside the anchored content, and **Finish** ends the review.
 
-**2. Wait for each event, then act on it.** Run **two** waiters, one per
-channel, each with its own cursor (`round` and `tseq`, both starting at 0):
+**2. Spawn the comment watcher** (see **The watcher** below) as a background
+sub-agent, once, right after the server is up. It owns comment threads for the
+whole review. You never run a `comments` waiter yourself.
+
+**3. Wait for each event, then act on it.** You run one waiter, on the rounds
+channel, with two cursors (`round` and `aseq`, both starting at 0):
 
 ```bash
-# rounds channel — edits, and the ack that releases the held reload
-python3 "$SKILL_DIR/server.py" wait --state "$STATE" --events rounds --since <round> --ack <round>
-# comments channel — discussion threads
-python3 "$SKILL_DIR/server.py" wait --state "$STATE" --events comments --threads-since <tseq>
+python3 "$SKILL_DIR/server.py" wait --state "$STATE" --events rounds \
+    --since <round> --asks-since <aseq> --ack <round>
 ```
 
-Keep both alive at all times, each relaunched as soon as it returns, and run
-both with the Bash tool's background mode — a wait blocks until its next event
-(up to 30 minutes), which outlives the foreground tool timeout, and you'll be
-notified when it completes. Its output is one JSON line.
+Keep it alive at all times, relaunched as soon as it returns, and run it with
+the Bash tool's background mode — a wait blocks until its next event (up to 30
+minutes), which outlives the foreground tool timeout, and you'll be notified
+when it completes. Its output is one JSON line.
 
-They are separate channels because applying a round is slow and comment
-threads are not sequenced against it. A single waiter is down for the whole
-span between receiving a round and acking it — and for any question you stop
-to ask the user mid-round — during which comments go undelivered. Both
-channels still report `finished`, `timeout`, and `server_gone`, so either loop
-can shut itself down.
+The channels are split because applying a round is slow and comment threads
+are not sequenced against it. One waiter is down for the whole span between
+receiving a round and acking it, and for any question you stop to ask the user
+mid-round. That gap is why the watcher is a separate agent rather than a
+sub-agent you dispatch per event: a background waiter you own can only wake you
+between tool calls, so a long round would still stall every comment behind it.
+The watcher blocks on its own `wait` and wakes on its own tool return, so
+nothing you do to the files delays it. Both channels report `finished`,
+`timeout`, and `server_gone`, so either agent can shut itself down.
 
 - `{"event":"submitted","round":N,"annotations":[...],"rounds":[...]}` —
   apply every annotation (see below), set `round = N`, then loop back to
@@ -97,25 +102,33 @@ can shut itself down.
   the rounds wait (with the ack) as soon as the edits are saved, before
   summarizing in chat — until you do, the user is still looking at the old
   page. If you have to stop and ask the user something before the round can
-  be applied, say so in chat and leave the round unacked; the comments
-  channel keeps running regardless. If the user submitted more than once
+  be applied, say so in chat and leave the round unacked; the watcher keeps
+  running regardless. If the user submitted more than once
   since your last wait, this includes all of those annotations, oldest first.
-- `{"event":"comments","seq":M,"pending":[{"id","n","page"}],"live_threads":K}`
-  — threads are waiting on a reply. Set `tseq = M` and relaunch the comments
-  wait without blocking: replies land in the overlay on their own. The event
-  carries no message text — the transcripts stay in `$STATE/threads.json`.
-  Route by `owner`: an entry with `"owner":"loop"` is your own question about
-  a blocked annotation, so answer it yourself (see **Asking mid-round**);
-  every other entry goes to a read-only sub-agent (see **Comment threads**).
-- `{"event":"finished"}` — the user is done. Both channels report this; stop
-  the other waiter and the background server if still running, `rm -rf
-  "$STATE"`, and give a short summary of what changed.
+- `{"event":"asks","ask_seq":A,"pending":[{"id","n","page","owner",...}]}` —
+  a thread you own has a user message. Set `aseq = A` and handle each entry;
+  the transcripts are in `$STATE/threads.json`. Two kinds arrive here, told
+  apart by whether the thread has an `annotation`: your own question about a
+  blocked annotation, answered by you because the reply is an instruction
+  about an edit (see **Asking mid-round**), or a thread the watcher escalated
+  because the user asked for a document change in it (see **Comment
+  threads**). Both end in a file edit and a confirming `reply`.
+- `{"event":"finished","unanswered":[...]}` — the user is done. Both channels
+  report this, so the watcher stops itself; stop the background server if
+  still running, `rm -rf "$STATE"`, and give a short summary of what changed.
+  `unanswered` lists any thread still awaiting a reply when the review ended,
+  including your own unanswered `ask` cards. Those threads are lost: the
+  server exits moments later, so nothing can be posted to them. Name them in
+  your summary (`C4 on sub/detail.html went unanswered`) rather than letting
+  them disappear with `$STATE` — a question the user asked and never got an
+  answer to is the one thing they will notice afterwards.
 - `{"event":"timeout"}` — no activity on that channel for a while. Relaunch it;
   say something in chat only if the whole review has gone quiet.
 - `{"event":"server_gone"}` — the server process died (crash or idle timeout).
-  Tell the user, and relaunch from step 1 if they want to continue. Reuse the
+  Tell the user, and relaunch from step 1 if they want to continue (the
+  watcher will have exited on the same event, so respawn it too). Reuse the
   same `$STATE`: comment threads, undelivered rounds, and the round counter
-  all survive the relaunch, so keep your `round` and `tseq` cursors as they
+  all survive the relaunch, so keep your `round` and `aseq` cursors as they
   are.
 
 Apply edits with Read/Edit on the source files between waits — do not restart
@@ -217,15 +230,18 @@ sentence and give the options as a terse numbered list. Put the long form
 (markup, tradeoffs) in chat — the user can answer either way, and can switch to
 the terminal if they want the detail.
 
-The thread comes back marked `"owner":"loop"`. Answer it yourself: the reply is
-an instruction about an edit, and sub-agents don't edit. Treat their choice as
-the note, apply the annotation, and `reply` to confirm.
+The thread is marked `"owner":"loop"`, which routes the user's answer to your
+rounds channel as an `asks` event and keeps it away from the watcher. Answer it
+yourself: the reply is an instruction about an edit, and the watcher doesn't
+edit. Treat their choice as the note, apply the annotation, and `reply` to
+confirm.
 
 If the round's other annotations are done and the answer hasn't arrived, don't
 hold the whole round hostage — ack the rest and defer the blocked one:
 
 ```bash
-python3 "$SKILL_DIR/server.py" wait --state "$STATE" --events rounds --since <round> --ack <round> --defer <id>
+python3 "$SKILL_DIR/server.py" wait --state "$STATE" --events rounds \
+    --since <round> --asks-since <aseq> --ack <round> --defer <id>
 ```
 
 The deferred annotation is excluded from the applied count and its card stays
@@ -252,40 +268,106 @@ waiting. Keep going until the `finished` event.
 ## Comment threads
 
 Threads live in `$STATE/threads.json` (server-owned; read it anytime for
-context, but only write through the `reply` subcommand). Each thread is
+context, but only write through the `reply` and `escalate` subcommands). Each thread is
 `{id, n, anchor, messages:[{who, text, at}]}` and persists across rounds and
 reloads until the user dismisses it in the overlay. Dismissed threads simply
 disappear — no action needed; if a `reply` fails with HTTP 404, the thread was
 dismissed while you were composing.
 
-### Answering in a sub-agent
+Threads are answered by the watcher, not by you. Two things still come back to
+you, both as `asks` events on the rounds channel: replies to your own `ask`
+cards, and threads the watcher escalated because the user asked for a document
+change. For an escalation, read the thread in `$STATE/threads.json`, make the
+edit as usual (the save reloads the page), then post the confirming reply:
+
+```bash
+python3 "$SKILL_DIR/server.py" reply --state "$STATE" --thread <id> --text='…'
+```
+
+Every file change in a review comes from you, so the snapshots, `revert`, and
+the round/ack sequencing stay intact.
+
+An escalated thread stays yours, which is right while the discussion is about
+the edit you just made. If it turns back into a question about the document,
+hand it to the watcher rather than answering it yourself:
+
+```bash
+python3 "$SKILL_DIR/server.py" escalate --state "$STATE" --thread <id> --release
+```
+
+Thread content is never part of the document. Only write it into the file when
+the user explicitly asks — in a custom annotation or a thread message — to
+persist the discussion as a callout/comment, and then author it on-brand.
+
+## The watcher
 
 Answering a thread means reading the document — often most of it — to explain
-a number, argue a tradeoff, or check a claim. Do that work in a sub-agent, so
-the file's text never lands in the review loop's context.
+a number, argue a tradeoff, or check a claim. That work belongs in a sub-agent,
+so the file's text never lands in your context, and the sub-agent has to own
+the waiting as well as the answering, so a slow round in your loop never delays
+a reply.
 
-If you have no sub-agent mechanism, answer the thread yourself under the same
-contract below — it is a delegation, not a requirement.
+Spawn it once, in the background, right after the server is up. If you have no
+sub-agent mechanism, run the same loop yourself between rounds — it is a
+delegation, not a requirement, but comments will then queue behind your edits.
 
-Dispatch one sub-agent per pending thread, all at once. Skip a thread that
-already has one in flight; when that sub-agent returns, re-read
-`$STATE/threads.json` and dispatch again if the user has added another message
-since.
+Give it `$STATE`, `$SKILL_DIR`, the absolute path of the reviewed file, and
+this contract. If the agent mechanism supports per-agent tool restrictions,
+give it file-reading tools and shell access, nothing else. Most allowlists
+name tools, not arguments, so shell access cannot be narrowed to the three
+`server.py` subcommands below, and some harnesses have no per-agent allowlist
+at all — the contract has to state the boundary itself either way. The watcher
+is authorized to read the reviewed files and run `wait`, `reply`, and
+`escalate`; it is not authorized to modify files or run unrelated shell
+commands.
 
-Give each sub-agent the thread id, `$STATE`, `$SKILL_DIR`, the absolute path
-of the reviewed file, and this contract:
-
-> You are answering one comment thread on a document under review. Read
-> `$STATE/threads.json` and find thread `<id>`: its `anchor` names the page
-> (`anchor.page`, relative to the reviewed file's directory — missing means
-> the reviewed file itself) and the text or element the user selected, and
-> `messages` is the discussion so far. Read whatever you need from the
-> document to answer the last user message well, and ground the answer in what
-> the document actually says — say so when it doesn't say.
+> You are the comment watcher for a document under review. You answer the
+> user's comment threads for as long as the review runs. You never modify
+> anything.
 >
-> Do not modify anything. No Edit, no Write, no shell command that writes to
-> the document, to `$STATE`, or anywhere else, and no `server.py` subcommand
-> other than `reply`. Posting the reply is your only side effect:
+> Loop, starting with `tseq = 0`:
+>
+> ```bash
+> python3 "$SKILL_DIR/server.py" wait --state "$STATE" \
+>     --events comments --threads-since <tseq> --timeout 540
+> ```
+>
+> Run it in the foreground and let it block; it prints one JSON line. Set your
+> shell tool's own timeout to its maximum (600000 ms in Claude Code) and keep
+> `--timeout` at 540, under that ceiling, so the server is what returns. At a
+> default tool timeout — 120s in Claude Code — the call is killed mid-wait and
+> prints nothing, which reads as the failure case below and stops you a few
+> minutes into the review. The server's own default is 1800, which every shell
+> tool would kill first.
+>
+> The shell tool may also return a live session before the command finishes;
+> when that happens, continue waiting on the same session until the command
+> prints its JSON result. A live-session yield is not a failure and must not
+> start a second waiter — two waiters on one cursor wake on the same event and
+> answer the same threads, and the user sees every reply twice.
+>
+> - `{"event":"comments","seq":M,"pending":[{"id","n","page"}]}` — set
+>   `tseq = M` and answer every listed thread, skipping any you are already
+>   working on in this turn. Then loop. Everything in `pending` is yours: the
+>   server excludes loop-owned threads from this channel, so you never have to
+>   filter it. Answering several at once is safe — the server serializes
+>   writes to `threads.json`, so concurrent replies cannot clobber each other.
+> - `{"event":"timeout"}` — read `$STATE/threads.json` and answer any thread
+>   whose last message is from the user and that has no `owner` field, then
+>   loop. This sweep is what catches a thread you missed: the cursor only
+>   moves forward, so a thread left unanswered will not be announced again.
+> - `{"event":"finished","unanswered":[...]}` or `{"event":"server_gone"}` —
+>   the review is over. Post nothing further: the server is gone or going, so
+>   a reply would fail. Stop looping and return a short summary of the threads
+>   you answered, and name anything in `unanswered` that was yours to answer
+>   so the review loop can pass it on.
+>
+> To answer thread `<id>`: read `$STATE/threads.json` and find it. Its `anchor`
+> names the page (`anchor.page`, relative to the reviewed file's directory —
+> missing means the reviewed file itself) and the text or element the user
+> selected; `messages` is the discussion so far. Read whatever you need from
+> the document to answer the last user message well, and ground the answer in
+> what the document actually says — say so when it doesn't say. Then post it:
 >
 > ```bash
 > python3 "$SKILL_DIR/server.py" reply --state "$STATE" --thread <id> --text='…'
@@ -293,21 +375,41 @@ of the reviewed file, and this contract:
 >
 > Use the `--text=…` form: a reply that happens to start with `-` would
 > otherwise be parsed as a flag. A 404 means the user dismissed the thread
-> while you were composing — stop, that is not an error. Return a one-line
-> summary of what you answered.
+> while you were composing — skip it, that is not an error.
 >
 > One exception: if the last user message asks for a change to the document,
-> post nothing and return the request verbatim instead. Edits are the review
-> loop's job, not yours.
+> post no reply. Hand the thread to the review loop instead, which will make
+> the edit and answer in the thread itself:
+>
+> ```bash
+> python3 "$SKILL_DIR/server.py" escalate --state "$STATE" --thread <id> \
+>     --text='one line on what they want changed'
+> ```
+>
+> Edits are the review loop's job, not yours. An escalated thread stops
+> appearing in your `pending` lists, so you will not be asked about it again
+> unless the loop hands it back. A 404 here means the same thing it does on
+> `reply`: the thread was dismissed, so skip it.
+>
+> If a `wait` call fails outright (non-zero exit, or output that isn't one
+> JSON line), treat it as transient: run it again with the same cursor. If it
+> fails twice in a row, stop and report that instead of looping.
+>
+> You are read-only except for the protocol operations performed by
+> `server.py reply` and `server.py escalate`. Do not modify any document,
+> repository file, or state file directly. Beyond reading files, do not run
+> shell commands other than `server.py wait`, `reply`, and `escalate`. Do not
+> use any other available write-capable tool. Threads marked `"owner":"loop"`
+> are the review loop's — never reply to one, even if you see it in
+> `threads.json` during a sweep. The `pending` list already excludes them; the
+> rule matters only when you read `threads.json` yourself.
 
-When a sub-agent returns an edit request, apply it yourself as usual (the save
-reloads the page), then post the confirming reply with the same `reply`
-command. Every file change in a review comes from the loop, so the snapshots,
-`revert`, and the round/ack sequencing stay intact.
-
-Thread content is never part of the document. Only write it into the file when
-the user explicitly asks — in a custom annotation or a thread message — to
-persist the discussion as a callout/comment, and then author it on-brand.
+Two operational notes for your side. The watcher is meant to run until the
+review ends, so treat its background task completing before you see `finished`
+as a fault: respawn it with the same contract and `tseq = 0`, which makes its
+first wait list every thread still pending. And its context grows across the
+review, since each answer reads the document; on a long review, expect it to
+slow down, and respawn it (again from `tseq = 0`) if it degrades.
 
 ## Notes
 
@@ -321,6 +423,10 @@ persist the discussion as a callout/comment, and then author it on-brand.
   page URL, so other local processes and web pages can't forge feedback.
 - Submitted-but-unapplied items stay visible in a collapsible "In progress"
   section of the panel until your ack marks their round applied.
+- Threads carry an `owner` field that decides which channel announces them:
+  absent for the user's own comments (the watcher's), `"loop"` for `ask` cards
+  and escalations (yours). The two channels count user messages separately —
+  `seq` and `ask_seq` — so neither agent is woken by the other's traffic.
 - The overlay's **Browse** button (or Escape) disarms annotation mode so the
   page's own links/tabs work normally; tool buttons re-arm it.
 - Unsubmitted annotations survive the live reload, so a save mid-annotation
