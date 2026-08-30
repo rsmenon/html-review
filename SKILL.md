@@ -61,8 +61,10 @@ python3 -m webbrowser "$URL"   # cross-platform; `open`/`xdg-open` also fine
 python3 "$SKILL_DIR/server.py" ready --state "$STATE" --timeout 90
 ```
 
-Start `serve` with the Bash tool's background mode; it runs until the review
-ends (or the tab is closed for an hour). Tell the user the page is open at
+Start `serve` with your harness's own background execution; it runs until the
+review ends (or the tab is closed for an hour). It is the one call whose output
+you never need back, but it must outlive the call that launched it. Tell the
+user the page is open at
 `$URL`: edit tools (Custom / Replace / Delete / Insert) mark changes that are
 batched with **Submit**, the Comment tool starts a live discussion thread shown
 as a margin card beside the anchored content, and **Finish** closes the review
@@ -88,10 +90,11 @@ python3 "$SKILL_DIR/server.py" wait --state "$STATE" --events rounds \
     --result <id>=applied --result <id>=failed:'why'
 ```
 
-Keep it alive at all times, relaunched as soon as it returns, and run it with
-the Bash tool's background mode — a wait blocks until its next event (up to 30
-minutes), which outlives the foreground tool timeout, and you'll be notified
-when it completes. Its output is one JSON line.
+Keep it alive at all times, relaunched as soon as it returns. Launch it so that
+its exit hands its output back to you: never with shell backgrounding (`&`,
+`nohup`, `setsid`, `disown`, `tmux`, or a redirect to a file), which returns
+instantly and leaves nothing to wake you. Read **Running a wait** below before
+the first one.
 
 The channels are split because applying a round is slow and comment threads
 are not sequenced against it. One waiter is down for the whole span between
@@ -181,6 +184,58 @@ Apply edits with Read/Edit on the source files between waits — do not restart
 the server. Edits made outside a round (say, a change requested in a comment
 thread) reload the page on save; edits inside a round are shown when your ack
 lands.
+
+## Running a wait
+
+A `wait` blocks until its next event, up to 30 minutes, then prints exactly one
+JSON line and exits. That line is the event, and it is the only copy. If you
+never see it, you did not receive the event: the round it carried stays
+undelivered, the panel keeps the items under "In progress", and the browser
+never reloads, so the user sits looking at a stale page waiting on you. Nothing
+else in the review will tell you this happened.
+
+So a wait has to be launched in a way that returns its output to you when it
+exits. Two mechanisms do that, and which one you use depends on the harness,
+not on the review:
+
+1. Harness-managed background execution, if you have it: a mode that registers
+   the call as a task and delivers its output to you when the process ends. Use
+   the server's default `--timeout` (1800). This is the better mode, since it
+   leaves you free to act between events.
+2. A blocking foreground call. Set the tool's own timeout to its maximum and
+   `--timeout` at least a minute under that ceiling, so the server is what
+   returns. A tool that kills the call prints nothing, which is
+   indistinguishable from a crash.
+
+Shell backgrounding is not one of them, and it is the specific mistake to guard
+against, because "run it in the background" reads like an invitation to type
+`&`. `nohup … &`, `setsid`, `disown`, a `tmux`/`screen` session, or any redirect
+of stdout to a file all return control instantly. The wait then runs unheard,
+prints its event into a file or the void, and exits, and no completion ever
+reaches you. The review looks alive and is not.
+
+Settle this before step 1: check which of the two mechanisms your harness has,
+and use it for every wait afterwards. If it has neither (no background tasks,
+and a foreground ceiling too short to be worth blocking on), fall back to short
+foreground waits, `--timeout 60`, relaunched back to back. That costs a turn per
+minute of idle review and loses no events.
+
+Then hold this invariant: from the moment the server is up until you see
+`finished`, exactly one rounds wait is outstanding. Never two, because two
+waiters sharing a cursor wake on the same event and apply the same round twice.
+Never zero, because a review with no waiter is indistinguishable, from your
+side, from a review where the user simply hasn't done anything yet. Check it
+before you end a turn: if you are about to write to the user and no wait is
+live, launch it first. Relaunch as part of the same action that acks a round,
+not after your summary.
+
+Suspect a missed event whenever the user asks whether you got their edits, or
+prompts you at all during a stretch you thought was idle. To check, run one
+short foreground wait (`--timeout 5`) with your current cursors. Every wait
+re-reads state from scratch, so anything undelivered comes back immediately,
+and `{"event":"timeout"}` means you really were idle. Recovery is always just
+that: the cursors live with you and the server holds a round until you ack it,
+so an event that went unheard is still there to collect.
 
 ## Applying annotations
 
@@ -389,13 +444,20 @@ commands.
 >     --events comments --threads-since <tseq> --timeout 540
 > ```
 >
-> Run it in the foreground and let it block; it prints one JSON line. Set your
-> shell tool's own timeout to its maximum (600000 ms in Claude Code) and keep
-> `--timeout` at 540, under that ceiling, so the server is what returns. At a
-> default tool timeout — 120s in Claude Code — the call is killed mid-wait and
-> prints nothing, which reads as the failure case below and stops you a few
-> minutes into the review. The server's own default is 1800, which every shell
-> tool would kill first.
+> Run it in the foreground and let it block; it prints one JSON line, and that
+> line is the only copy of the event. Set your shell tool's own timeout to its
+> maximum (commonly 600s) and keep `--timeout` under that ceiling by a minute
+> or so, at 540, so the server is what returns. At a typical default tool
+> timeout of 120s the call is killed mid-wait and prints nothing, which reads
+> as the failure case below and stops you a few minutes into the review. The
+> server's own default is 1800, which every shell tool would kill first.
+>
+> Do not background the wait with `&`, `nohup`, `setsid`, `disown`, `tmux`, or a
+> redirect of its output to a file. Those return instantly, so you never see the
+> JSON line and never learn the event happened; the threads it named then sit
+> unanswered for the rest of the review. If your harness offers background
+> execution that hands you the output when the process exits, that works too.
+> A shell `&` does not.
 >
 > The shell tool may also return a live session before the command finishes;
 > when that happens, continue waiting on the same session until the command
